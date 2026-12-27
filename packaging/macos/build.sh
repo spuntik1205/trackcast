@@ -23,12 +23,12 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
 lipo -create -output "$APP/Contents/MacOS/trackcast" "${PROGRAMS[@]}"
 cp LICENSE "$APP/Contents/Resources/LICENSE"
 
-if [[ -f assets/logo.png ]]; then
+if [[ -f assets/icon-macos.png ]]; then
     ICONS="$STAGE/Trackcast.iconset"
     mkdir "$ICONS"
     for size in 16 32 128 256 512; do
-        sips -z "$size" "$size" assets/logo.png --out "$ICONS/icon_${size}x${size}.png" >/dev/null
-        sips -z $((size * 2)) $((size * 2)) assets/logo.png --out "$ICONS/icon_${size}x${size}@2x.png" >/dev/null
+        sips -z "$size" "$size" assets/icon-macos.png --out "$ICONS/icon_${size}x${size}.png" >/dev/null
+        sips -z $((size * 2)) $((size * 2)) assets/icon-macos.png --out "$ICONS/icon_${size}x${size}@2x.png" >/dev/null
     done
     iconutil -c icns "$ICONS" -o "$APP/Contents/Resources/Trackcast.icns"
 fi

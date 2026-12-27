@@ -1,8 +1,8 @@
 //! Takes in the logo, if there is one yet, and describes the Windows program.
 //!
-//! Put the logo at `assets/logo.png` (square, at least 256 pixels). It then appears in
-//! the sidebar, in the Windows program and in every installer. The sidebar and the README
-//! use `assets/logo-dark.png` on light backgrounds, if there is one.
+//! The sidebar shows `assets/logo.png`, or `assets/logo-dark.png` on light backgrounds.
+//! `assets/icon.png` is the icon of the Windows program and of the installers. All are
+//! square, and the app can be built without them.
 
 use std::{env, fs, path::Path};
 
@@ -32,10 +32,11 @@ fn main() {
         format!("VER_PATCH={}", part("PATCH")),
         format!("VER_TEXT=\"{}\"", env::var("CARGO_PKG_VERSION").unwrap()),
     ];
-    if has_logo {
+    let icon_source = logo.with_file_name("icon.png");
+    if icon_source.is_file() {
         let icon = out.join("trackcast.ico");
-        image::open(logo)
-            .expect("assets/logo.png is not a picture")
+        image::open(&icon_source)
+            .expect("assets/icon.png is not a picture")
             .resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3)
             .to_rgba8()
             .save(&icon)

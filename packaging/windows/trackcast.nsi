@@ -1,7 +1,7 @@
 ; Setup wizard for Windows, based on the one of Tuner. Build it in this folder with:
 ;   makensis -DVERSION=0.1.0 -DEXE=trackcast.exe -DFFMPEG=ffmpeg -DOUTFILE=setup.exe trackcast.nsi
 ; FFMPEG is an unpacked FFmpeg build with bin\ffmpeg.exe, bin\ffprobe.exe and LICENSE.
-; Add -DICON=trackcast.ico once there is a logo.
+; Add -DICON=trackcast.ico with assets/icon.png turned into an .ico.
 ;
 ; Installs for the current user only, so Windows does not ask for administrator rights.
 

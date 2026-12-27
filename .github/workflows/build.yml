@@ -114,8 +114,8 @@ jobs:
           echo "$FFMPEG_SHA256  $BUILD.zip" | sha256sum -c
           unzip -q "$BUILD.zip"
           ICON=
-          if [ -f ../../assets/logo.png ]; then
-            convert ../../assets/logo.png -resize 256x256 -define icon:auto-resize=256,64,48,32,16 trackcast.ico
+          if [ -f ../../assets/icon.png ]; then
+            convert ../../assets/icon.png -resize 256x256 -define icon:auto-resize=256,64,48,32,16 trackcast.ico
             ICON=-DICON=trackcast.ico
           fi
           makensis -V2 -DVERSION="$VERSION" -DEXE=trackcast.exe -DFFMPEG="$BUILD" $ICON \

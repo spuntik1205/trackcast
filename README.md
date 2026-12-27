@@ -97,8 +97,9 @@ On macOS, use Cmd instead of Ctrl.
   user interface.
 - `crates/app`: the GPUI app.
 - `crates/core/src/i18n.rs`: the Czech texts. A test fails if one is missing.
-- `assets/logo.png`: the logo, and `logo-dark.png` for light backgrounds. It
-  shows up in the sidebar, the Windows program and all installers.
+- `assets/logo.png`: the logo, and `logo-dark.png` for light backgrounds.
+- `assets/icon.png`: the logo on a black tile, for the installed app and the Windows
+  setup. `icon-macos.png` has the margin that macOS expects.
 - `packaging/`: what the installers are made from.
 - `docs/FORMAT.md`: both pack formats.
 - `docs/PROTOCOL.md`: the plan for sessions, shared with the future Android app.
