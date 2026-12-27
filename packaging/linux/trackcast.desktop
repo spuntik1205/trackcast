@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Trackcast
+Comment=Make dubs, alone or with friends
+Comment[cs]=Tvoř dabingy na vlastní pěst i s kamarády
+Exec=trackcast %f
+Icon=trackcast
+Terminal=false
+Categories=AudioVideo;AudioVideoEditing;
+Keywords=dub;dubbing;dabing;video;voice;
+StartupWMClass=trackcast

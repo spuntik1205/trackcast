@@ -1,0 +1,5 @@
+/target
+/dist
+/file format
+/packaging/windows/*.exe
+/packaging/windows/ffmpeg-*
