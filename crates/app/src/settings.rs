@@ -1,5 +1,6 @@
 use crate::{
     colors::ColorSettings,
+    microphone::input_devices,
     motion::{appear_nth, rise},
     player::output_devices,
     shell::{Go, Page, go, notify, pick},
@@ -36,6 +37,7 @@ pub struct SettingsPage {
     name: Entity<InputState>,
     volume: Entity<SliderState>,
     devices: Vec<String>,
+    microphones: Vec<String>,
     /// `None` while checking, then what was found.
     ffmpeg: Option<Option<Ffmpeg>>,
     data_mb: Option<u64>,
@@ -149,6 +151,7 @@ impl SettingsPage {
             name,
             volume,
             devices: Vec::new(),
+            microphones: Vec::new(),
             ffmpeg: None,
             data_mb: None,
             colors: cx.new(|cx| ColorSettings::new(window, cx)),
@@ -177,11 +180,17 @@ impl SettingsPage {
         cx.spawn(async move |this, cx| {
             let found = cx
                 .background_spawn(async move {
-                    (output_devices(), media::ffmpeg_info(), folder_size(&root))
+                    (
+                        output_devices(),
+                        media::ffmpeg_info(),
+                        folder_size(&root),
+                        input_devices(),
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.devices = found.0;
+                this.microphones = found.3;
                 this.ffmpeg = Some(found.1);
                 this.data_mb = Some(found.2.div_ceil(1_000_000));
                 cx.notify();
@@ -230,6 +239,32 @@ impl SettingsPage {
             change_settings(cx, |settings| change(settings, on))
         });
         Self::row(name, description, toggle, cx)
+    }
+
+    /// Chooses one of the sound devices, or whatever the system uses.
+    fn device(
+        id: &'static str,
+        name: &'static str,
+        found: &[String],
+        wanted: &Option<String>,
+        change: fn(&mut Settings, Option<String>),
+    ) -> Select {
+        let mut devices = vec![None];
+        devices.extend(found.iter().cloned().map(Some));
+        // Keep showing a device that is unplugged at the moment.
+        if !devices.contains(wanted) {
+            devices.push(wanted.clone());
+        }
+        let chosen = devices.iter().position(|d| d == wanted).unwrap_or(0);
+        let labels = devices.iter().map(|device| match device {
+            Some(name) => name.clone().into(),
+            None => t("System default").into(),
+        });
+        let labels = labels.collect();
+        Select::new(id, name, labels, chosen, move |index, _, cx| {
+            let device = devices[index].clone();
+            change_settings(cx, |settings| change(settings, device));
+        })
     }
 
     /// A row that chooses one of several values.
@@ -299,7 +334,7 @@ impl SettingsPage {
             .child(Self::row(t("Your name"), hint, name, cx))
             .child(Self::row(
                 t("Picture"),
-                t("Stored only on this computer"),
+                t("Friends in a session see it"),
                 picture,
                 cx,
             ))
@@ -372,32 +407,19 @@ impl SettingsPage {
     }
 
     fn audio(&self, settings: &Settings, cx: &App) -> Div {
-        let mut devices = vec![None];
-        devices.extend(self.devices.iter().cloned().map(Some));
-        // Keep showing a device that is unplugged at the moment.
-        if !devices.contains(&settings.output_device) {
-            devices.push(settings.output_device.clone());
-        }
-        let chosen = devices
-            .iter()
-            .position(|d| *d == settings.output_device)
-            .unwrap_or(0);
-        let labels = devices
-            .iter()
-            .map(|device| match device {
-                Some(name) => name.clone().into(),
-                None => t("System default").into(),
-            })
-            .collect();
-        let device = Select::new(
+        let output = Self::device(
             "output-device",
             t("Output device"),
-            labels,
-            chosen,
-            move |index, _, cx| {
-                let device = devices[index].clone();
-                change_settings(cx, |settings| settings.output_device = device);
-            },
+            &self.devices,
+            &settings.output_device,
+            |s, device| s.output_device = device,
+        );
+        let microphone = Self::device(
+            "input-device",
+            t("Microphone"),
+            &self.microphones,
+            &settings.input_device,
+            |s, device| s.input_device = device,
         );
         let volume = div()
             .flex()
@@ -418,14 +440,37 @@ impl SettingsPage {
         panel(cx)
             .child(Self::row(
                 t("Output device"),
-                t("Where the editor plays sound"),
-                device,
+                t("Where sound is played"),
+                output,
                 cx,
             ))
+            .child(Self::row(t("Volume"), t("Volume of the video"), volume, cx))
             .child(Self::row(
-                t("Volume"),
-                t("Volume of the video in the editor"),
-                volume,
+                t("Microphone"),
+                t("What the studio records with"),
+                microphone,
+                cx,
+            ))
+            .child(Self::choice(
+                "original",
+                t("Original under your lines"),
+                t("How much of the video's own sound is left where a line was recorded"),
+                [0, 10, 20, 35, 50, 100]
+                    .map(|p| (p, percent(p as f64 / 100.)))
+                    .to_vec(),
+                settings.original_percent,
+                |s, value| s.original_percent = value,
+                cx,
+            ))
+            .child(Self::choice(
+                "recording-delay",
+                t("Recordings come late by"),
+                t("Raise it if your voice is behind the picture, as with wireless headphones"),
+                [0, 25, 50, 75, 100, 150, 200, 250, 300]
+                    .map(|ms| (ms, format!("{ms} ms")))
+                    .to_vec(),
+                settings.recording_delay_ms,
+                |s, value| s.recording_delay_ms = value,
                 cx,
             ))
     }

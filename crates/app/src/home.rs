@@ -1,7 +1,8 @@
 use crate::{
     motion::{appear_nth, hover, rise},
-    shell::{Go, Page, go, notify},
-    store::{Dubbing, Store, store},
+    shell::{Go, Page, go},
+    store::{Dubbing, store},
+    studio::recordings_in,
     theme::{mix, scheme},
     ui::{
         Button, IconButton, Kind, avatar, cover, dialog, empty_state, follow_focus, heading, panel,
@@ -12,14 +13,14 @@ use gpui_kit::{prelude::*, *};
 use std::path::PathBuf;
 use trackcast_core::{
     Project,
-    i18n::{Noun, ago, count, describe, t, tf},
+    i18n::{Noun, ago, count, t, tf},
     project::now,
 };
 
 pub struct Home {
     projects: Vec<Project>,
-    /// Asks before deleting: the project's id and title.
-    deleting: Option<(String, String)>,
+    /// Asks before deleting: the title, how many recordings go with it, and what to do.
+    deleting: Option<(String, Option<usize>, Go)>,
     scroll: ScrollHandle,
 }
 
@@ -171,7 +172,7 @@ impl Home {
             remove_label: t("Delete project"),
         };
         let remove = cx.listener(move |this, _, _, cx| {
-            this.deleting = Some((id.clone(), name.clone()));
+            this.deleting = Some((name.clone(), None, Go::Deleted(id.clone())));
             cx.notify();
         });
         let open = move |cx: &mut App| go(Go::Project(open_id.clone()), cx);
@@ -193,12 +194,12 @@ impl Home {
             icon: "mic",
             remove_label: t("Remove from this list"),
         };
-        let remove = cx.listener(move |_, _, _, cx| {
-            if let Err(error) = cx.global_mut::<Store>().remove_dubbing(&sha256) {
-                notify(
-                    tf("Could not update the list: {}", &[&describe(&error)]),
-                    cx,
-                );
+        let title = name(&dubbing.title);
+        let remove = cx.listener(move |this, _, _, cx| {
+            let to = Go::DeletedDub(sha256.clone());
+            match recordings_in(&store(cx).dub_dir(&sha256)) {
+                0 => go(to, cx),
+                count => this.deleting = Some((title.clone(), Some(count), to)),
             }
             cx.notify();
         });
@@ -249,11 +250,23 @@ impl Render for Home {
             .enumerate()
             .map(|(index, d)| Self::dubbing_card(d, index, window, cx))
             .collect();
-        let deleting = self.deleting.clone().map(|(id, name)| {
-            let text = tf(
-                "“{}” will be deleted for good. Packs you exported and your original video are kept.",
-                &[&name],
-            );
+        let deleting = self.deleting.clone().map(|(name, recordings, to)| {
+            let (heading, text) = match recordings {
+                None => (
+                    t("Delete project?"),
+                    tf(
+                        "“{}” will be deleted for good. Packs you exported and your original video are kept.",
+                        &[&name],
+                    ),
+                ),
+                Some(count) => (
+                    t("Delete dubbing?"),
+                    tf(
+                        "“{}” will be deleted for good, with everything recorded for it. Recorded lines: {}. The pack file and videos you exported are kept.",
+                        &[&name, &count],
+                    ),
+                ),
+            };
             let keep = Button::new("keep", t("Cancel"), Kind::Ghost).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.deleting = None;
@@ -265,10 +278,10 @@ impl Render for Home {
                 .careful()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.deleting = None;
-                    go(Go::Deleted(id.clone()), cx);
+                    go(to.clone(), cx);
                 }));
             dialog(
-                t("Delete project?"),
+                heading,
                 420.,
                 div().child(text),
                 vec![keep, delete],

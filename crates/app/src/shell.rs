@@ -6,7 +6,7 @@ use crate::{
     motion::{animate, appear, hover, rise},
     onboarding::Onboarding,
     settings::SettingsPage,
-    store::{change_settings, store},
+    store::{Store, change_settings, store},
     studio::Studio,
     theme::{self, FONT, mix, readable_on, scheme},
     ui::{IconButton, Tooltip, avatar, icon},
@@ -57,6 +57,7 @@ impl Page {
     }
 }
 
+#[derive(Clone)]
 pub enum Go {
     Page(Page),
     /// A project in the library.
@@ -67,6 +68,8 @@ pub enum Go {
     Dub(PathBuf),
     /// Home, after deleting this project.
     Deleted(String),
+    /// Home, after deleting the dubbing of this pack.
+    DeletedDub(String),
     /// The part of the settings with the keyboard shortcuts.
     Shortcuts,
     Tutorial,
@@ -226,12 +229,14 @@ impl Shell {
             weak.update(cx, |editor, cx| editor.may_close(cx))
                 .unwrap_or(true)
         });
+        let studio = cx.new(|cx| Studio::new(window, cx));
         cx.on_app_quit(|this: &mut Self, cx| {
             if !this.editor.update(cx, |editor, cx| editor.may_close(cx)) {
                 // Quit from outside, with no window to wait in: the task needs a moment
                 // to stop ffmpeg and remove what it has written.
                 std::thread::sleep(Duration::from_millis(1500));
             }
+            std::thread::sleep(this.studio.update(cx, |studio, _| studio.quit()));
             async {}
         })
         .detach();
@@ -243,7 +248,7 @@ impl Shell {
             page,
             visits: 0,
             home: cx.new(Home::new),
-            studio: cx.new(|_| Studio::default()),
+            studio,
             settings: cx.new(|cx| SettingsPage::new(window, cx)),
             editor,
             onboarding,
@@ -282,6 +287,16 @@ impl Shell {
                 }
                 Page::Home
             }
+            Go::DeletedDub(sha256) => {
+                self.studio.update(cx, |s, cx| s.forget(&sha256, cx));
+                if let Err(error) = cx.global_mut::<Store>().remove_dubbing(&sha256) {
+                    notify(
+                        tf("Could not update the list: {}", &[&describe(&error)]),
+                        cx,
+                    );
+                }
+                Page::Home
+            }
             Go::Shortcuts => {
                 self.settings.update(cx, |s, _| s.show_shortcuts());
                 Page::Settings
@@ -310,6 +325,12 @@ impl Shell {
                 .editor
                 .update(cx, |editor, cx| editor.enter(usable, cx)),
             _ => self.editor.update(cx, |editor, cx| editor.leave(cx)),
+        }
+        match page {
+            Page::Studio => self
+                .studio
+                .update(cx, |studio, cx| studio.enter(usable, cx)),
+            _ => self.studio.update(cx, |studio, cx| studio.leave(cx)),
         }
         match page {
             Page::Home => self.home.update(cx, |home, cx| home.reload(cx)),

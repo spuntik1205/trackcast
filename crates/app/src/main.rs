@@ -3,6 +3,7 @@
 mod colors;
 mod editor;
 mod home;
+mod microphone;
 mod motion;
 mod onboarding;
 mod player;

@@ -11,13 +11,19 @@ use std::{
     io::Read,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{Receiver, TryRecvError, sync_channel},
     },
     time::{Duration, Instant},
 };
-use trackcast_core::media::{self, MediaInfo};
+use trackcast_core::{
+    media::{self, MediaInfo},
+    sound::Mix,
+};
+
+/// What the times of the sound threads are counted from.
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 pub struct Player {
     path: PathBuf,
@@ -33,7 +39,11 @@ pub struct Player {
     resume: Option<Task<()>>,
     seek: Option<Task<()>>,
     next_seek: Option<u64>,
+    /// Makes what is heard on top of the video, for the sample rate of the device.
+    pub voices: Option<Voices>,
 }
+
+pub type Voices = Arc<dyn Fn(u32) -> Mix + Send + Sync>;
 
 struct Run {
     start_ms: u64,
@@ -60,6 +70,8 @@ struct Shared {
     running: AtomicBool,
     /// Frames that have reached the ear, not just the device.
     heard: AtomicU64,
+    /// When that was, in microseconds since `EPOCH`.
+    heard_at: AtomicU64,
     /// Set when the device is gone.
     failed: AtomicBool,
     /// The bits of an `f32`.
@@ -116,6 +128,19 @@ impl Clock {
         }
     }
 
+    /// When the first frame was heard.
+    fn began(&self) -> Option<Instant> {
+        match self {
+            Self::Sound { shared, rate, .. } => {
+                let heard = shared.heard.load(Ordering::Relaxed);
+                let at = Duration::from_micros(shared.heard_at.load(Ordering::Relaxed));
+                let before = Duration::from_micros(heard * 1_000_000 / rate);
+                (heard > 0).then(|| *EPOCH + at.saturating_sub(before))
+            }
+            Self::Time(started) => *started,
+        }
+    }
+
     fn failed(&self) -> bool {
         matches!(self, Self::Sound { shared, .. } if shared.failed.load(Ordering::Relaxed))
     }
@@ -149,11 +174,18 @@ impl Player {
             resume: None,
             seek: None,
             next_seek: None,
+            voices: None,
         }
     }
 
     pub fn position(&self) -> u64 {
         self.position_ms
+    }
+
+    /// When this playback was at which moment of the video.
+    pub fn began(&self) -> Option<(Instant, u64)> {
+        let run = self.run.as_ref()?;
+        Some((run.clock.began()?, run.start_ms))
     }
 
     pub fn is_playing(&self) -> bool {
@@ -171,7 +203,7 @@ impl Player {
         self.next_seek = None;
         let start_ms = self.position_ms;
         let frames = self.frames(start_ms)?;
-        let clock = if self.info.audio.is_empty() || !sound {
+        let clock = if self.info.audio.is_empty() && self.voices.is_none() || !sound {
             Clock::Time(None)
         } else {
             // Without a usable sound device the video still plays.
@@ -229,26 +261,45 @@ impl Player {
             .context("No sound output")?;
         let config = device.default_output_config()?;
         let rate = config.sample_rate().0;
-        let (decoder, mut stream) = media::audio_stream(&self.path, self.track, start_ms, rate)?;
+        let mut film = match self.info.audio.is_empty() {
+            true => None,
+            false => Some(media::audio_stream(&self.path, self.track, start_ms, rate)?),
+        };
+        let voices = self.voices.clone();
+        let frames_at = move |ms: u64| ms * rate as u64 / 1000;
+        let (mut first, end) = (frames_at(start_ms), frames_at(self.info.duration_ms));
         let (sender, chunks) = sync_channel::<Vec<f32>>(24);
         std::thread::spawn(move || {
-            let _decoder = decoder;
+            let mix = voices
+                .map(|voices| voices(rate))
+                .filter(|mix| !mix.is_empty());
             let mut bytes = vec![0; 2048 * 8];
             loop {
                 // Fill the chunk, but keep the shorter one at the end of the file.
                 let mut filled = 0;
-                while filled < bytes.len() {
+                while let (Some((_, stream)), true) = (&mut film, filled < bytes.len()) {
                     match stream.read(&mut bytes[filled..]) {
                         Ok(0) | Err(_) => break,
                         Ok(read) => filled += read,
                     }
                 }
-                let samples = bytes[..filled - filled % 8]
+                filled -= filled % 8;
+                if mix.is_some() && filled < bytes.len() {
+                    // A voice may be heard after the video's own sound has ended.
+                    let left = end.saturating_sub(first).min(bytes.len() as u64 / 8) as usize * 8;
+                    bytes[filled..].fill(0);
+                    filled = filled.max(left);
+                }
+                let mut samples: Vec<f32> = bytes[..filled]
                     .as_chunks::<4>()
                     .0
                     .iter()
                     .map(|b| f32::from_le_bytes(*b))
                     .collect();
+                if let Some(mix) = &mix {
+                    mix.apply(first, &mut samples);
+                }
+                first += filled as u64 / 8;
                 if filled == 0 || sender.send(samples).is_err() {
                     return;
                 }
@@ -256,6 +307,7 @@ impl Player {
         });
         let shared = Arc::new(Shared::default());
         shared.set_volume(settings.volume);
+        LazyLock::force(&EPOCH);
         let feed = Feed {
             chunks,
             chunk: Vec::new(),
@@ -434,7 +486,10 @@ impl Player {
 /// Names of the devices worth choosing from. May take a moment.
 pub fn output_devices() -> Vec<String> {
     let devices = cpal::default_host().output_devices().into_iter().flatten();
-    let mut names: Vec<String> = devices.filter_map(|d| d.name().ok()).collect();
+    tidy_names(devices.filter_map(|d| d.name().ok()).collect())
+}
+
+pub fn tidy_names(mut names: Vec<String>) -> Vec<String> {
     if cfg!(target_os = "linux") {
         // The default is offered separately; JACK and OSS are only bridges to the same cards.
         names.retain(|name| !matches!(name.as_str(), "default" | "jack" | "oss"));
@@ -459,7 +514,10 @@ impl Feed {
         let frames = (out.len() / channels) as u64;
         self.room = self.room.max(frames);
         let heard = self.played.saturating_sub(delay.max(self.room - frames));
-        shared.heard.fetch_max(heard, Ordering::Relaxed);
+        if shared.heard.fetch_max(heard, Ordering::Relaxed) < heard {
+            let now = EPOCH.elapsed().as_micros() as u64;
+            shared.heard_at.store(now, Ordering::Relaxed);
+        }
         if !shared.running.load(Ordering::Relaxed) {
             return;
         }

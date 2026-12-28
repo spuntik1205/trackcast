@@ -16,8 +16,9 @@
 
 - **Home**: your projects and dubbings
 - **Editor**: turn a video into a dub pack
-- **Studio**: bring in a pack and check its SHA-256. Sessions and recording are
-  not built yet.
+- **Studio**: choose a character, record its lines over the film, and export the
+  dubbed video. Friends with the same pack can join you live: one of you is the
+  server, and there is nothing in between.
 - **Settings**: profile, language (English or Czech), a black, white or
   custom color theme, sound, preview, keyboard shortcuts, export and more
 
@@ -108,8 +109,8 @@ On macOS, use Cmd instead of Ctrl.
 
 ## Code
 
-- `crates/core`: pack formats, project model, subtitles, hashing and FFmpeg. No
-  user interface.
+- `crates/core`: pack formats, project model, subtitles, FFmpeg, recordings and
+  sessions. No user interface.
 - `crates/app`: the GPUI app.
 - `crates/core/src/i18n.rs`: the Czech texts. A test fails if one is missing.
 - `assets/logo.png`: the logo, and `logo-dark.png` for light backgrounds.
@@ -117,7 +118,7 @@ On macOS, use Cmd instead of Ctrl.
   setup. `icon-macos.png` has the margin that macOS expects.
 - `packaging/`: what the installers are made from.
 - `docs/FORMAT.md`: both pack formats.
-- `docs/PROTOCOL.md`: the plan for sessions, shared with the future Android app.
+- `docs/PROTOCOL.md`: how sessions work, for other apps such as one for Android.
 
 ```sh
 cargo test

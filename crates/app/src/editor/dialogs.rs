@@ -3,7 +3,7 @@
 use super::Editor;
 use crate::{
     shell::{Go, dialog_failed, go, notify},
-    store::store,
+    store::{file_name, store},
     theme::{character_color, readable_on, scheme},
     ui::{Button, Kind, chip, dialog, field, icon, input, keep_enter, progress_bar},
 };
@@ -187,21 +187,9 @@ impl Editor {
             PackKind::Trackcast => "tcast",
             PackKind::ChoicerVoicer => "zip",
         };
-        let safe: String = project
-            .title
-            .chars()
-            .map(|c| {
-                if "/\\:*?\"<>|".contains(c) || c.is_control() {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .take(80)
-            .collect();
         let folder = store(cx).export_folder();
         let quality = store(cx).settings.export_quality;
-        let name = format!("{}.{extension}", safe.trim_matches(['.', ' ']));
+        let name = file_name(&project.title, extension);
         let target = cx.prompt_for_new_path(&folder, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let mut target = match target.await {

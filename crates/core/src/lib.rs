@@ -3,12 +3,15 @@
 //! The pack format and the studio protocol are documented in `docs/` so other
 //! clients, such as the planned Android app, can implement them without this crate.
 
+pub mod dub;
 pub mod hash;
 pub mod i18n;
 pub mod legacy;
 pub mod media;
 pub mod pack;
 pub mod project;
+pub mod session;
+pub mod sound;
 pub mod source;
 pub mod subtitles;
 

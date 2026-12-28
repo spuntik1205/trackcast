@@ -6,12 +6,13 @@
 use crate::{
     Progress,
     i18n::{t, tf},
+    sound::Mix,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
@@ -666,25 +667,103 @@ pub fn encode_mp4(
     let mut command = ffmpeg();
     video_input(&mut command, video);
     command.args(["-map", "0:v:0"]);
-    if info.video_codec == "h264" && matches!(info.pixel_format.as_str(), "yuv420p" | "yuvj420p") {
-        command.args(["-c:v", "copy"]);
-    } else {
-        command
-            .args(["-vf", &picture_filter(&info), "-pix_fmt", "yuv420p"])
-            .args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                "medium",
-                "-crf",
-                quality.crf(),
-            ]);
-    }
+    h264(&mut command, &info, quality);
     map_audio(&mut command, &info, track, &["-c:a", "aac", "-b:a", "160k"]);
     command.args(["-movflags", "+faststart", "-f", "mp4"]);
     transcode(&mut command, target, info.duration_ms, progress, &|f| {
         progress.set(f * 0.98)
     })
+}
+
+/// Writes the film's sound with the voices in it: stereo `f32` samples at the rate of `mix`.
+pub fn mix_sound(
+    video: &Path,
+    track: usize,
+    duration_ms: u64,
+    mix: &Mix,
+    target: &Path,
+    progress: &Progress,
+) -> Result<()> {
+    let has_sound = track < probe_for(video, progress)?.audio.len();
+    let mut film = match has_sound {
+        true => Some(audio_stream(video, track, 0, mix.rate)?),
+        false => None,
+    };
+    if let Some((decoder, _)) = &film {
+        progress.watch(&decoder.child);
+    }
+    let mut out = std::io::BufWriter::new(std::fs::File::create(target)?);
+    let frames = duration_ms * mix.rate as u64 / 1000;
+    let mut bytes = vec![0u8; 8 * 8192];
+    let mut first = 0;
+    while first < frames {
+        progress.check()?;
+        let count = (frames - first).min(8192) as usize;
+        let mut filled = 0;
+        if let Some((_, stream)) = &mut film {
+            while filled < count * 8 {
+                match stream.read(&mut bytes[filled..count * 8])? {
+                    0 => break,
+                    read => filled += read,
+                }
+            }
+        }
+        // The sound may end before the picture.
+        bytes[filled..].fill(0);
+        let samples = bytes[..count * 8].as_chunks::<4>().0;
+        let mut samples: Vec<f32> = samples.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        mix.apply(first, &mut samples);
+        for sample in samples {
+            out.write_all(&sample.to_le_bytes())?;
+        }
+        first += count as u64;
+        progress.set(first as f64 / frames as f64 * 0.3);
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// The film's picture with other sound, as H.264 and AAC in MP4.
+pub fn encode_dub(
+    video: &Path,
+    sound: &Path,
+    rate: u32,
+    target: &Path,
+    progress: &Progress,
+) -> Result<()> {
+    let info = probe_for(video, progress)?;
+    let mut command = ffmpeg();
+    video_input(&mut command, video);
+    command
+        .args(["-f", "f32le", "-ar", &rate.to_string(), "-ac", "2", "-i"])
+        .arg(input(sound))
+        .args(["-map", "0:v:0", "-map", "1:a:0"]);
+    h264(&mut command, &info, Quality::High);
+    command
+        .args(["-c:a", "aac", "-b:a", "192k"])
+        .args(["-map_metadata", "-1", "-map_chapters", "-1"])
+        .args(["-movflags", "+faststart", "-f", "mp4"]);
+    transcode(&mut command, target, info.duration_ms, progress, &|f| {
+        progress.set(0.3 + f * 0.7)
+    })
+}
+
+/// Copies H.264 that every device can play, and encodes everything else.
+fn h264(command: &mut Command, info: &MediaInfo, quality: Quality) {
+    if info.video_codec == "h264" && matches!(info.pixel_format.as_str(), "yuv420p" | "yuvj420p") {
+        command.args(["-c:v", "copy"]);
+        return;
+    }
+    command
+        .args(["-vf", &picture_filter(info), "-pix_fmt", "yuv420p"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            quality.crf(),
+        ]);
 }
 
 /// Theora and Vorbis in Ogg, the only video the Choicer Voicer engine plays.

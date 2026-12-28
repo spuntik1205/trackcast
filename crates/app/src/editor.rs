@@ -1030,6 +1030,7 @@ impl Editor {
             Shortcut::NextLine => self.select_neighbour(true, window, cx),
             Shortcut::AddLine => self.add_clip_here(window, cx),
             Shortcut::DeleteLine => self.delete_clip(window, cx),
+            Shortcut::Record => return,
             Shortcut::ZoomIn => self.zoom(ZOOM_STEP, cx),
             Shortcut::ZoomOut => self.zoom(1. / ZOOM_STEP, cx),
             Shortcut::ZoomFit => self.zoom(0., cx),

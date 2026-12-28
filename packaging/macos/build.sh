@@ -50,6 +50,7 @@ cat >"$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleLocalizations</key><array><string>en</string><string>cs</string></array>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
+    <key>NSMicrophoneUsageDescription</key><string>Trackcast records your voice for the lines you dub.</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

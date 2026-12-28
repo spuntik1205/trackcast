@@ -30,7 +30,7 @@ fn explain(page: Page) -> &'static str {
             "Turn a video into a dub pack. Drag on the timeline to mark a line, choose who says it and type what they say.",
         ),
         Page::Studio => t(
-            "Bring a pack to dub it. Soon friends with the same file will be able to join you, with one of you as the server.",
+            "Bring a pack, choose who you are and record your lines. Friends with the same file can join you, with one of you as the server.",
         ),
         Page::Settings => t("Your name, language, theme, sound and more. There are no accounts."),
     }

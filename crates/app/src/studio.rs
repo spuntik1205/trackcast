@@ -1,53 +1,168 @@
-//! Brings a pack in and fingerprints it. Hosting, joining and recording come next;
-//! `docs/PROTOCOL.md` has the plan.
+//! Dubbing a pack, alone or in a session with friends.
+//! `docs/PROTOCOL.md` describes how sessions work.
+
+mod view;
 
 use crate::{
-    shell::{Go, go, notify, pick},
+    microphone::Microphone,
+    player::Player,
+    shell::{Go, dialog_failed, go, notify, pick},
+    shortcuts::{self, Shortcut},
     store::{Dubbing, Store, store},
-    theme::{MONO, scheme},
-    ui::{
-        Button, IconButton, Kind, chip, cover, empty_state, heading, icon, panel, progress_bar,
-        title,
-    },
 };
 use anyhow::{Context as _, Result};
-use gpui_kit::{prelude::*, *};
-use std::{path::PathBuf, sync::Arc};
+use gpui_kit::{component::input::InputState, prelude::*, *};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use trackcast_core::{
-    Progress, hash,
-    i18n::{Noun, count, describe, t, tf},
-    pack,
+    Clip, Progress,
+    dub::{Board, Dub, Person, Sounds},
+    hash,
+    i18n::{Language, describe, t, tf},
+    media, pack,
     project::now,
+    session::{Event, HostOptions, Invite, PORT, Reach, Session, Topic},
+    sound::{MAX_TAKE_SECONDS, Voice},
 };
 
-#[derive(Default)]
+/// The film starts this long before the line that is recorded.
+const LEAD: u64 = 3000;
+/// How much is kept around a line, for those who start early or speak slowly.
+const BEFORE: u64 = 300;
+const AFTER: u64 = 700;
+/// What recordings are stored at. Nearly all devices use it.
+const RATE: u32 = 48_000;
+
+struct Open {
+    dub: Dub,
+    me: Person,
+    key: String,
+    selected: Option<u32>,
+    /// Missing while the video loads, or if it cannot be opened.
+    player: Option<Entity<Player>>,
+    media_failed: bool,
+    sounds: Arc<Sounds>,
+    live: Option<Live>,
+    recording: Option<Recording>,
+    /// Pictures of other people, next to the text they were made from.
+    faces: HashMap<String, (String, Option<Arc<RenderImage>>)>,
+}
+
+/// A running session.
+struct Live {
+    session: Session,
+    online: Vec<String>,
+    /// For the host: what to pass on.
+    invite: Option<(String, Reach)>,
+    /// A guest is in once the first state has come.
+    is_in: bool,
+    is_lost: bool,
+    _events: Task<()>,
+}
+
+struct Recording {
+    clip: Clip,
+    microphone: Microphone,
+    /// When the film starts to play, which is later for lines at its very beginning.
+    plays_at: Instant,
+    /// Where in the film the line is spoken towards.
+    from_ms: u64,
+    is_playing: bool,
+    /// When the film was at `from_ms`, as told again and again.
+    began: Vec<Instant>,
+}
+
+struct Job {
+    label: SharedString,
+    progress: Arc<Progress>,
+    _task: Task<()>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Dialog {
+    Session,
+    /// Give up the recording of this line?
+    Remove(u32),
+}
+
 pub struct Studio {
-    current: Option<Dubbing>,
+    focus: FocusHandle,
+    open: Option<Open>,
     checking: Option<(Arc<Progress>, Task<()>)>,
+    job: Option<Job>,
+    dialog: Option<Dialog>,
+    code: Entity<InputState>,
+    /// Ask the router to let friends in.
+    internet: bool,
+    only_mine: bool,
+    lines: UniformListScrollHandle,
+    refocus: bool,
+    language: Option<Language>,
 }
 
 impl Studio {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            open: None,
+            checking: None,
+            job: None,
+            dialog: None,
+            code: cx.new(|cx| InputState::new(window, cx)),
+            // Opens a way into the home network, so that has to be wanted.
+            internet: false,
+            only_mine: false,
+            lines: UniformListScrollHandle::new(),
+            refocus: false,
+            language: None,
+        }
+    }
+
+    /// Opens a pack, unless that would end something that is going on.
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.current = None;
+        if self.open.as_ref().is_some_and(|open| open.live.is_some()) {
+            return notify(t("Leave the session before you open another pack."), cx);
+        }
+        if self.job.is_some() {
+            return notify(t("Wait for the current task to finish, or cancel it."), cx);
+        }
+        self.close(cx);
         let progress = Arc::new(Progress::default());
+        let known = store(cx).dubbings.iter().find(|d| d.path == path).cloned();
+        let store = store(cx);
+        let (covers, dubs) = (store.cover_dir(""), store.dub_dir(""));
         let job = cx.background_spawn({
             let progress = progress.clone();
-            let root = store(cx).cover_dir("");
-            async move { read_pack(path, root, &progress) }
+            async move {
+                let dubbing = match known {
+                    // It was unpacked before, so the file itself is not needed any more.
+                    Some(known) if !path.exists() && dubs.join(&known.sha256).is_dir() => known,
+                    _ => read_pack(path, covers, &progress)?,
+                };
+                let dir = dubs.join(&dubbing.sha256);
+                let dub = Dub::open(&dubbing.path, &dubbing.sha256, &dir, &progress)?;
+                let info = media::probe_for(&dub.project.video, &progress);
+                Ok::<_, anyhow::Error>((dubbing, dub, info))
+            }
         });
         let task = cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.checking = None;
                 match result {
-                    Ok(dubbing) => {
-                        if let Err(error) = cx.global_mut::<Store>().put_dubbing(dubbing.clone()) {
+                    Ok((mut dubbing, dub, info)) => {
+                        dubbing.modified = now();
+                        if let Err(error) = cx.global_mut::<Store>().put_dubbing(dubbing) {
                             notify(
                                 tf("Could not save your dubbings: {}", &[&describe(&error)]),
                                 cx,
                             );
                         }
-                        this.current = Some(dubbing);
+                        this.show(dub, info, cx);
                     }
                     Err(error) => notify(describe(&error), cx),
                 }
@@ -58,121 +173,731 @@ impl Studio {
         cx.notify();
     }
 
-    fn details(&self, dubbing: &Dubbing, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let s = scheme(cx);
-        let sha256 = dubbing.sha256.clone();
-        // An author may have been saved without a name.
-        let authors = dubbing.authors.join(", ");
-        div()
-            .flex()
-            .gap(px(20.))
-            .p(px(16.))
-            .child(
-                cover(dubbing.cover.clone(), "mic", 10., cx)
-                    .w(px(264.))
-                    .h(px(148.))
-                    .flex_none(),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(title(dubbing.title.clone(), 20.))
-                    .when(!authors.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(s.text_secondary)
-                                .child(tf("By {}", &[&authors])),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .child(chip(count(dubbing.lines, Noun::Line), true, cx))
-                            .children(
-                                dubbing
-                                    .characters
-                                    .iter()
-                                    .map(|name| chip(name.clone(), false, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .p(px(10.))
-                            .rounded(px(10.))
-                            .bg(s.control)
-                            .child(icon("verified", 22., s.text))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(s.text_muted)
-                                            .child(t("SHA-256 · everyone in a session needs a file with this code")),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(MONO)
-                                            .text_size(px(11.5))
-                                            .child(sha256.clone()),
-                                    ),
-                            )
-                            .child(
-                                Button::new("copy-hash", t("Copy"), Kind::Glass).on_click(
-                                    move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            sha256.clone(),
-                                        ));
-                                        notify(t("Copied"), cx);
-                                    },
-                                ),
-                            ),
-                    ),
-            )
-            .child(
-                IconButton::new("close-pack", "close", t("Close pack")).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.current = None;
-                        cx.notify();
-                    },
-                )),
-            )
+    fn show(&mut self, mut dub: Dub, info: Result<media::MediaInfo>, cx: &mut Context<Self>) {
+        let (me, key) = match cx.global_mut::<Store>().me() {
+            Ok(me) => me,
+            Err(error) => return notify(describe(&error), cx),
+        };
+        dub.board.meet(me.clone());
+        let project = &dub.project;
+        let first = project.clips.first();
+        // Goes on with what is still missing.
+        let next = |clip: &&Clip| !dub.board.takes.contains_key(&clip.id);
+        let selected = project.clips.iter().find(next).or(first).map(|c| c.id);
+        let height = store(cx).settings.preview_height;
+        let track = project.audio_track;
+        let (player, media_failed) = match info {
+            Ok(info) => {
+                let track = if track < info.audio.len() { track } else { 0 };
+                let player = cx.new(|_| Player::new(project.video.clone(), track, info, height));
+                cx.observe(&player, |_, _, cx| cx.notify()).detach();
+                (Some(player), false)
+            }
+            Err(error) => {
+                notify(describe(&error), cx);
+                (None, true)
+            }
+        };
+        self.open = Some(Open {
+            dub,
+            me,
+            key,
+            selected,
+            player,
+            media_failed,
+            sounds: Default::default(),
+            live: None,
+            recording: None,
+            faces: Default::default(),
+        });
+        self.refocus = true;
+        self.board_changed(cx);
+        self.select(selected, cx);
     }
 
-    fn coming(name: &'static str, title: &'static str, body: &'static str, cx: &App) -> Div {
-        let s = scheme(cx);
-        panel(cx)
-            .flex_1()
-            .p(px(18.))
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(icon(name, 26., s.text_secondary))
-                    .child(chip(t("Coming soon"), false, cx)),
-            )
-            .child(div().pt(px(6.)).child(heading(title)))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .line_height(px(19.))
-                    .text_color(s.text_muted)
-                    .child(body),
-            )
+    /// Closes the pack, and leaves its session.
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.stop_recording(false, cx);
+        self.pause(cx);
+        self.dialog = None;
+        self.open = None;
+        cx.notify();
     }
+
+    /// Lets go of a dub that is about to be deleted.
+    pub fn forget(&mut self, sha256: &str, cx: &mut Context<Self>) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.dub.sha256 == sha256)
+        {
+            self.close(cx);
+        }
+    }
+
+    pub fn enter(&mut self, usable: bool, cx: &mut Context<Self>) {
+        self.refocus = usable;
+        // The name or picture may have changed. Those in a session keep what they joined with.
+        if let Ok((me, _)) = cx.global_mut::<Store>().me()
+            && let Some(open) = self.open.as_mut().filter(|open| open.live.is_none())
+        {
+            open.dub.board.meet(me.clone());
+            open.me = me;
+        }
+        cx.notify();
+    }
+
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.stop_recording(false, cx);
+        self.pause(cx);
+    }
+
+    /// Called before the app ends. Returns how long the rest needs to finish.
+    pub fn quit(&mut self) -> Duration {
+        let exports = self.job.take().map(|job| job.progress.cancel()).is_some();
+        let live = self.open.take().is_some_and(|open| open.live.is_some());
+        match (exports, live) {
+            (true, _) => Duration::from_millis(1500),
+            (_, true) => Duration::from_millis(400),
+            _ => Duration::ZERO,
+        }
+    }
+
+    // Lines
+
+    fn clip(&self) -> Option<&Clip> {
+        let open = self.open.as_ref()?;
+        open.dub.project.clip(open.selected?)
+    }
+
+    /// The lines in the list, by their place in the project.
+    fn shown_lines(&self) -> Vec<usize> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+        let clips = open.dub.project.clips.iter().enumerate();
+        let is_mine = |clip: &Clip| open.dub.board.cast.get(&clip.character) == Some(&open.me.id);
+        clips
+            .filter(|(_, clip)| !self.only_mine || is_mine(clip))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn select(&mut self, clip: Option<u32>, cx: &mut Context<Self>) {
+        if self.is_recording() {
+            return;
+        }
+        let shown = self.shown_lines();
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        open.selected = clip;
+        let clips = &open.dub.project.clips;
+        if let Some(clip) = clip.and_then(|id| open.dub.project.clip(id)) {
+            let at = clip.start_ms;
+            let row = shown.iter().position(|index| clips[*index].id == clip.id);
+            if let Some(row) = row {
+                self.lines.scroll_to_item(row, ScrollStrategy::Center);
+            }
+            self.with_player(cx, |player, cx| {
+                player.pause(cx);
+                player.seek(at, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    fn select_neighbour(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let shown = self.shown_lines();
+        let Some(open) = &self.open else {
+            return;
+        };
+        let clips = &open.dub.project.clips;
+        let here = clips.iter().position(|c| Some(c.id) == open.selected);
+        let here = here.unwrap_or(0);
+        let next = if forward {
+            shown.iter().find(|index| **index > here)
+        } else {
+            shown.iter().rfind(|index| **index < here)
+        };
+        if let Some(index) = next {
+            self.select(Some(clips[*index].id), cx);
+        }
+    }
+
+    // Playing
+
+    fn player(&self) -> Option<&Entity<Player>> {
+        self.open.as_ref()?.player.as_ref()
+    }
+
+    fn is_playing(&self, cx: &App) -> bool {
+        self.player().is_some_and(|p| p.read(cx).is_playing())
+    }
+
+    fn with_player(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Player, &mut Context<Player>) -> Result<()>,
+    ) {
+        if let Some(player) = self.player().cloned()
+            && let Err(error) = player.update(cx, f)
+        {
+            notify(tf("Could not play: {}", &[&describe(&error)]), cx);
+        }
+    }
+
+    fn pause(&mut self, cx: &mut Context<Self>) {
+        self.with_player(cx, |player, cx| {
+            player.pause(cx);
+            Ok(())
+        });
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        self.with_player(cx, |player, cx| {
+            if player.is_playing() {
+                player.pause(cx);
+                return Ok(());
+            }
+            if player.position() + 100 >= player.info.duration_ms {
+                player.seek(0, cx)?;
+            }
+            player.play(None, cx)
+        });
+    }
+
+    /// Plays the selected line with whatever is recorded around it.
+    fn play_line(&mut self, cx: &mut Context<Self>) {
+        let Some((start, end)) = self.clip().map(|c| (c.start_ms, c.end_ms)) else {
+            return;
+        };
+        self.with_player(cx, |player, cx| {
+            player.pause(cx);
+            player.seek(start.saturating_sub(BEFORE), cx)?;
+            player.play(Some(end + AFTER), cx)
+        });
+    }
+
+    /// What the film is played with from now on.
+    fn set_voices(&mut self, without: Option<u32>, cx: &mut Context<Self>) {
+        let rest = store(cx).settings.original_percent as f32 / 100.;
+        let Some(open) = &self.open else {
+            return;
+        };
+        let (dub, sounds) = (open.dub.clone(), open.sounds.clone());
+        let voices = move |rate| dub.mix(&sounds, rate, rest, without);
+        if let Some(player) = &open.player {
+            player.update(cx, |player, _| player.voices = Some(Arc::new(voices)));
+        }
+    }
+
+    // Recording
+
+    fn is_recording(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.recording.is_some())
+    }
+
+    /// Who else speaks this line, if it is not free.
+    fn taken_by(&self, clip: &Clip) -> Option<&Person> {
+        let open = self.open.as_ref()?;
+        let speaker = open.dub.board.cast.get(&clip.character)?;
+        // Alone, everything can be recorded.
+        let is_other = *speaker != open.me.id && open.live.is_some();
+        is_other.then(|| open.dub.board.person(speaker)).flatten()
+    }
+
+    fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if self.is_recording() {
+            return self.stop_recording(true, cx);
+        }
+        let Some(clip) = self.clip().cloned() else {
+            return;
+        };
+        if let Some(person) = self.taken_by(&clip) {
+            let name = person.name.clone();
+            return notify(tf("{} speaks this character.", &[&name]), cx);
+        }
+        if clip.end_ms - clip.start_ms + LEAD + 2000 > MAX_TAKE_SECONDS as u64 * 1000 {
+            return notify(t("This line is too long to be recorded in one go."), cx);
+        }
+        if self.player().is_none() {
+            return;
+        }
+        let microphone = match Microphone::open(store(cx).settings.input_device.as_deref()) {
+            Ok(microphone) => microphone,
+            Err(error) => return notify(describe(&error), cx),
+        };
+        self.set_voices(Some(clip.id), cx);
+        let from_ms = clip.start_ms.saturating_sub(LEAD);
+        self.with_player(cx, |player, cx| {
+            player.pause(cx);
+            player.seek(from_ms, cx)
+        });
+        let wait = LEAD - (clip.start_ms - from_ms);
+        if let Some(open) = &mut self.open {
+            open.recording = Some(Recording {
+                clip,
+                microphone,
+                plays_at: Instant::now() + Duration::from_millis(wait),
+                from_ms,
+                is_playing: false,
+                began: Vec::new(),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Called for every frame that is drawn.
+    fn advance_recording(&mut self, cx: &mut Context<Self>) {
+        let player = self.player().cloned();
+        let Some(recording) = self.open.as_mut().and_then(|open| open.recording.as_mut()) else {
+            return;
+        };
+        if recording.microphone.failed() {
+            self.stop_recording(false, cx);
+            return notify(t("The microphone was disconnected."), cx);
+        }
+        if !recording.is_playing {
+            if Instant::now() >= recording.plays_at {
+                recording.is_playing = true;
+                let until = recording.clip.end_ms + AFTER;
+                self.with_player(cx, |player, cx| player.play(Some(until), cx));
+            }
+            return;
+        }
+        let Some(player) = player else {
+            return;
+        };
+        if let Some((began, _)) = player.read(cx).began() {
+            recording.began.push(began);
+        }
+        if !player.read(cx).is_playing() {
+            self.stop_recording(true, cx);
+        }
+    }
+
+    /// Ends the recording. It is only kept if some of the line was spoken.
+    fn stop_recording(&mut self, keep: bool, cx: &mut Context<Self>) {
+        let Some(recording) = self.open.as_mut().and_then(|open| open.recording.take()) else {
+            return;
+        };
+        let position = self.player().map_or(0, |p| p.read(cx).position());
+        self.pause(cx);
+        let clip = &recording.clip;
+        if keep && recording.is_playing && position > clip.start_ms + 200 {
+            // On hearing the film late, everybody also speaks late.
+            let late = store(cx).settings.recording_delay_ms as u64;
+            match cut(&recording, position, late) {
+                Some((voice, start_ms)) => self.keep(clip.id, start_ms, voice, cx),
+                None => notify(
+                    t(
+                        "Nothing was heard. Check the microphone in the settings, and that Trackcast may use it.",
+                    ),
+                    cx,
+                ),
+            }
+        }
+        self.set_voices(None, cx);
+        let at = recording.clip.start_ms;
+        self.with_player(cx, |player, cx| player.seek(at, cx));
+        cx.notify();
+    }
+
+    fn keep(&mut self, clip: u32, start_ms: u64, voice: Voice, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        match open.dub.record(clip, start_ms, &voice, &open.me.id) {
+            Ok(take) => {
+                if let Some(live) = &open.live {
+                    live.session.record(take);
+                }
+            }
+            Err(error) => notify(
+                tf("Could not save the recording: {}", &[&describe(&error)]),
+                cx,
+            ),
+        }
+    }
+
+    fn remove_take(&mut self, clip: u32, cx: &mut Context<Self>) {
+        self.dialog = None;
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        match &open.live {
+            Some(live) => live.session.remove(clip),
+            None => {
+                open.dub.board.takes.remove(&clip);
+                self.save(cx);
+            }
+        }
+        self.board_changed(cx);
+    }
+
+    /// Whether the user may delete this line's recording.
+    fn may_remove(&self, clip: u32) -> bool {
+        self.open.as_ref().is_some_and(|open| {
+            let take = open.dub.board.takes.get(&clip);
+            let is_boss = open.live.as_ref().is_none_or(|live| live.session.is_host);
+            take.is_some_and(|take| is_boss || take.by == open.me.id)
+        })
+    }
+
+    // Together
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = &self.open
+            && let Err(error) = open.dub.save()
+        {
+            notify(tf("Could not save: {}", &[&describe(&error)]), cx);
+        }
+    }
+
+    /// Takes a character, or gives it back.
+    fn toggle_role(&mut self, character: u32, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let speaker = open.dub.board.cast.get(&character);
+        let is_mine = speaker == Some(&open.me.id);
+        match &open.live {
+            Some(live) if speaker.is_none() => live.session.claim(character),
+            Some(live) if is_mine || live.session.is_host => live.session.release(character),
+            Some(_) => {}
+            None => {
+                if is_mine {
+                    open.dub.board.cast.remove(&character);
+                } else {
+                    open.dub.board.cast.insert(character, open.me.id.clone());
+                }
+                self.save(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn host(&mut self, cx: &mut Context<Self>) {
+        let internet = self.internet;
+        let Some(open) = &self.open else {
+            return;
+        };
+        let options = HostOptions {
+            internet,
+            port: PORT,
+        };
+        match Session::host(open.topic(), options) {
+            Ok(session) => self.go_live(session, cx),
+            Err(error) => notify(describe(&error), cx),
+        }
+    }
+
+    fn join(&mut self, cx: &mut Context<Self>) {
+        let code = self.code.read(cx).value();
+        let Some(open) = &self.open else {
+            return;
+        };
+        match Invite::parse(&code) {
+            Ok(invite) => {
+                let session = Session::join(open.topic(), invite);
+                self.go_live(session, cx);
+            }
+            Err(error) => notify(describe(&error), cx),
+        }
+    }
+
+    fn go_live(&mut self, session: Session, cx: &mut Context<Self>) {
+        self.stop_recording(false, cx);
+        let events = cx.spawn(async move |this, cx| {
+            loop {
+                let pause = Duration::from_millis(50);
+                cx.background_executor().timer(pause).await;
+                if !matches!(this.update(cx, Self::listen), Ok(true)) {
+                    return;
+                }
+            }
+        });
+        if let Some(open) = &mut self.open {
+            let is_in = session.is_host;
+            open.live = Some(Live {
+                session,
+                online: Vec::new(),
+                invite: None,
+                is_in,
+                is_lost: false,
+                _events: events,
+            });
+        }
+        cx.notify();
+    }
+
+    fn end_session(&mut self, cx: &mut Context<Self>) {
+        self.stop_recording(false, cx);
+        if let Some(open) = &mut self.open {
+            open.live = None;
+        }
+        self.dialog = None;
+        cx.notify();
+    }
+
+    /// Takes in what the session has to tell. False once it is over.
+    fn listen(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut board_changed = false;
+        loop {
+            let Some(open) = &mut self.open else {
+                return false;
+            };
+            let Some(live) = &mut open.live else {
+                return false;
+            };
+            let Ok(event) = live.session.events.try_recv() else {
+                break;
+            };
+            match event {
+                Event::State { board, online } => {
+                    if !live.is_in {
+                        self.dialog = None;
+                    }
+                    (live.is_in, live.is_lost) = (true, false);
+                    let before = std::mem::replace(&mut live.online, online);
+                    let is_new = |id: &&String| **id != open.me.id && !before.contains(id);
+                    let names: Vec<String> = live
+                        .online
+                        .iter()
+                        .filter(is_new)
+                        .filter_map(|id| Some(board.person(id)?.name.clone()))
+                        .collect();
+                    open.dub.board = board;
+                    board_changed = true;
+                    if !names.is_empty() {
+                        notify(tf("Here now: {}", &[&names.join(", ")]), cx);
+                    }
+                }
+                Event::Sound => board_changed = true,
+                Event::Invite { code, reach } => live.invite = Some((code, reach)),
+                Event::Lost => {
+                    live.is_lost = true;
+                    notify(t("The connection was lost. Trying again…"), cx);
+                }
+                Event::Ended(reason) => {
+                    // What was recorded stays, so a recording can go on.
+                    open.live = None;
+                    if let Some(reason) = reason {
+                        notify(reason, cx);
+                    }
+                    cx.notify();
+                    return false;
+                }
+            }
+            cx.notify();
+        }
+        if board_changed {
+            self.board_changed(cx);
+        }
+        true
+    }
+
+    fn board_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.open {
+            open.learn_faces();
+            let without = open.recording.as_ref().map(|r| r.clip.id);
+            self.set_voices(without, cx);
+        }
+        cx.notify();
+    }
+
+    // Exporting
+
+    fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        if open.dub.board.takes.is_empty() {
+            return notify(t("Record at least one line first."), cx);
+        }
+        self.stop_recording(false, cx);
+        self.pause(cx);
+        let Some(open) = &self.open else {
+            return;
+        };
+        let folder = store(cx).export_folder();
+        let name = crate::store::file_name(&open.dub.project.title, "mp4");
+        let target = cx.prompt_for_new_path(&folder, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let mut target = match target.await {
+                Ok(Ok(Some(target))) => target,
+                Ok(Err(error)) => {
+                    let _ = cx.update(|_, cx| dialog_failed(&error, cx));
+                    return;
+                }
+                _ => return,
+            };
+            let mut exists = false;
+            if target.extension().is_none_or(|e| e != "mp4") {
+                target.as_mut_os_string().push(".mp4");
+                // The file dialog could not have asked about this name.
+                exists = target.exists();
+            }
+            let _ = this.update(cx, |this, cx| {
+                if exists {
+                    let name = target.display();
+                    return notify(tf("{} already exists. Choose another name.", &[&name]), cx);
+                }
+                this.export_to(target, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn export_to(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        let Some(open) = self.open.as_ref().filter(|_| self.job.is_none()) else {
+            return;
+        };
+        if target == open.dub.project.video {
+            return notify(t("This is the original video. Choose another name."), cx);
+        }
+        let rest = store(cx).settings.original_percent as f32 / 100.;
+        let progress = Arc::new(Progress::default());
+        let label = tf("Exporting “{}”…", &[&open.dub.project.title]);
+        let work = cx.background_spawn({
+            let (dub, target, progress) = (open.dub.clone(), target.clone(), progress.clone());
+            async move { dub.export(&target, rest, &progress) }
+        });
+        let _task = cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.job = None;
+                this.refocus = true;
+                match result {
+                    Ok(()) => notify(tf("Saved to {}", &[&target.display()]), cx),
+                    Err(error) => notify(describe(&error), cx),
+                }
+                cx.notify();
+            });
+        });
+        self.job = Some(Job {
+            label: label.into(),
+            progress,
+            _task,
+        });
+        cx.notify();
+    }
+
+    // Keyboard
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if self.open.is_none() || self.dialog.is_some() || self.job.is_some() {
+            return;
+        }
+        if self.is_recording() {
+            match key.key.as_str() {
+                "escape" => self.stop_recording(false, cx),
+                "space" | "enter" => self.stop_recording(true, cx),
+                _ if shortcuts::find(key, &store(cx).settings.shortcuts)
+                    == Some(Shortcut::Record) =>
+                {
+                    self.stop_recording(true, cx)
+                }
+                _ => {}
+            }
+            return cx.stop_propagation();
+        }
+        let Some(shortcut) = shortcuts::find(key, &store(cx).settings.shortcuts) else {
+            return;
+        };
+        // A button reached with Tab is pressed by these.
+        let presses = matches!(key.key.as_str(), "space" | "enter") && !key.modifiers.modified();
+        if presses && !self.focus.is_focused(window) {
+            return;
+        }
+        match shortcut {
+            Shortcut::Record => self.toggle_recording(cx),
+            Shortcut::Play => self.toggle_play(cx),
+            Shortcut::PlayLine => self.play_line(cx),
+            Shortcut::PreviousLine => self.select_neighbour(false, cx),
+            Shortcut::NextLine => self.select_neighbour(true, cx),
+            Shortcut::DeleteLine => self.ask_to_remove(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn ask_to_remove(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = self.clip().map(|clip| clip.id) else {
+            return;
+        };
+        if self.may_remove(clip) {
+            self.dialog = Some(Dialog::Remove(clip));
+            cx.notify();
+        }
+    }
+}
+
+impl Open {
+    fn topic(&self) -> Topic {
+        Topic {
+            dir: self.dub.dir.clone(),
+            sha256: self.dub.sha256.clone(),
+            project: self.dub.project.clone(),
+            board: self.dub.board.clone(),
+            me: self.me.clone(),
+            key: self.key.clone(),
+        }
+    }
+
+    fn learn_faces(&mut self) {
+        let Board { people, .. } = &self.dub.board;
+        for person in people {
+            let text = person.picture.clone().unwrap_or_default();
+            if self
+                .faces
+                .get(&person.id)
+                .is_none_or(|known| known.0 != text)
+            {
+                let face = person.picture_bytes().and_then(|png| read_face(&png));
+                self.faces.insert(person.id.clone(), (text, face));
+            }
+        }
+    }
+}
+
+/// Reads a small PNG. It came from somebody else, so it may not claim to be huge.
+fn read_face(png: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(256);
+    limits.max_image_height = Some(256);
+    reader.limits(limits);
+    let mut picture = reader.decode().ok()?.to_rgba8();
+    for pixel in picture.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let frame = image::Frame::new(picture);
+    Some(Arc::new(RenderImage::new(vec![frame])))
+}
+
+/// The part of the recording that belongs to the line, and where it starts in the film.
+fn cut(recording: &Recording, position: u64, late: u64) -> Option<(Voice, u64)> {
+    let mut began = recording.began.clone();
+    began.sort();
+    let began = *began.get(began.len() / 2)?;
+    let at = |ms: u64| began + Duration::from_millis(ms.saturating_sub(recording.from_ms) + late);
+    let start = recording.clip.start_ms.saturating_sub(BEFORE);
+    let end = (recording.clip.end_ms + AFTER).min(position);
+    let (voice, starts) = recording.microphone.between(at(start), at(end))?;
+    if voice.samples.iter().all(|s| s.abs() < 1e-5) {
+        return None;
+    }
+    // A microphone that needed a moment begins later than wanted.
+    let missed = starts.saturating_duration_since(at(start)).as_millis() as u64;
+    let voice = Voice {
+        samples: voice.resampled(RATE),
+        rate: RATE,
+    };
+    Some((voice, start + missed))
 }
 
 fn read_pack(path: PathBuf, covers: PathBuf, progress: &Progress) -> Result<Dubbing> {
@@ -208,83 +933,192 @@ fn choose(window: &mut Window, cx: &mut App) {
     });
 }
 
-impl Render for Studio {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if let Some((progress, _)) = &self.checking {
-            window.request_animation_frame();
-            div()
-                .p(px(48.))
-                .flex()
-                .flex_col()
-                .gap(px(16.))
-                .child(t("Checking the pack…"))
-                .child(progress_bar(progress.fraction(), cx))
-                .into_any_element()
-        } else if let Some(dubbing) = self.current.clone() {
-            self.details(&dubbing, cx).into_any_element()
-        } else {
-            empty_state(
-                "upload_file",
-                t("Bring a dub pack"),
-                t("Open a Trackcast pack (.tcast) or a Choicer Voicer pack (.zip), or drop one here. Its SHA-256 code is how a session makes sure everyone has the same file."),
-                cx,
-            )
-            .child(
-                div().pt(px(8.)).child(
-                    Button::new("import", t("Import pack"), Kind::Accent)
-                        .icon("upload_file")
-                        .on_click(|_, window, cx| choose(window, cx)),
-                ),
-            )
-            .into_any_element()
-        };
-        div()
-            .id("studio")
-            .size_full()
-            .overflow_y_scroll()
-            .on_drop(|paths: &ExternalPaths, _, cx| {
-                if let Some(path) = paths.paths().first() {
-                    go(Go::Dub(path.clone()), cx);
+/// How many recordings are kept in this folder of a dub.
+pub fn recordings_in(dir: &Path) -> usize {
+    let board = std::fs::read(dir.join("board.json")).ok();
+    let board = board.and_then(|json| serde_json::from_slice::<Board>(&json).ok());
+    board.map_or(0, |board| board.takes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui_kit` has one of its own, which is made from this one.
+    use crate::{shell::Snackbar, theme};
+    use core::prelude::v1::test;
+    use gpui_kit::{base::Root, test::TestWindowExt};
+    use std::process::Command;
+    use trackcast_core::{Project, media::Quality};
+
+    /// A pack with two characters who say two lines each.
+    fn make_pack(dir: &Path) -> PathBuf {
+        let film = dir.join("film.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-t", "9", "-i"])
+            .args(["testsrc2=s=64x36:r=25", "-c:v", "mpeg4"])
+            .arg(&film)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut project = Project::new("Film".into(), film, 9000);
+        let who = [project.add_character("A"), project.add_character("B")];
+        for line in 0..4u64 {
+            let start = line * 2000;
+            let text = format!("Line {line}");
+            project.add_clip(who[line as usize % 2], start, start + 1000, text);
+        }
+        let pack = dir.join("film.tcast");
+        pack::export(&project, &pack, Quality::High, &Progress::default()).unwrap();
+        pack
+    }
+
+    fn voice() -> Voice {
+        let samples = (0..RATE).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+        Voice {
+            rate: RATE,
+            samples,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_pack_is_dubbed_alone_and_with_a_friend(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let pack = make_pack(dir.path());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut store = Store::at(dir.path().join("data")).unwrap();
+            store.profile.name = "Ann".into();
+            store.settings.animations = false;
+            cx.set_global(store);
+            cx.set_global(Snackbar::default());
+            theme::apply(WindowAppearance::Dark, cx);
+        });
+        let mut content = None;
+        let window = cx.open_window(size(px(1200.), px(800.)), |window, cx| {
+            let studio = cx.new(|cx| Studio::new(window, cx));
+            content = Some(studio.clone());
+            Root::new(studio, window, cx)
+        });
+        let studio = content.unwrap();
+        let any = window.into();
+        studio.update(cx, |studio, cx| studio.open(pack.clone(), cx));
+        cx.run_until_parked();
+
+        // Alone: a role, the lines, and a recording that can be deleted again.
+        let first = studio.read_with(cx, |studio, _| {
+            let open = studio.open.as_ref().expect("the pack did not open");
+            assert!(open.player.is_some());
+            assert_eq!(open.selected, Some(open.dub.project.clips[0].id));
+            open.dub.project.characters[0].id
+        });
+        let role = ElementId::from(("role", first as usize));
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(role.clone(), cx);
+            window.click("next-line", cx);
+            window.press("down", cx);
+            window.click("my-lines", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let line = studio.update(cx, |studio, cx| {
+            let open = studio.open.as_ref().unwrap();
+            assert_eq!(open.dub.board.cast.get(&first), Some(&open.me.id));
+            assert_eq!(studio.shown_lines(), [0, 2]);
+            let line = studio.clip().unwrap().clone();
+            assert_eq!(line.text, "Line 2");
+            studio.keep(line.id, line.start_ms, voice(), cx);
+            line.id
+        });
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("delete", cx);
+            window.render_frame(cx);
+            window.click("remove-now", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        studio.update(cx, |studio, cx| {
+            assert!(studio.open.as_ref().unwrap().dub.board.takes.is_empty());
+            studio.keep(line, 4000, voice(), cx);
+        });
+
+        // Together: a friend with the same pack joins with the invitation.
+        cx.update_window(any, |_, window, cx| {
+            window.click("session", cx);
+            window.render_frame(cx);
+            assert!(
+                !studio.read(cx).internet,
+                "the router is only asked if wanted"
+            );
+            window.click("host", cx);
+        })
+        .unwrap();
+        let wait = |cx: &mut TestAppContext, what: &str, ready: &dyn Fn(&Studio) -> bool| {
+            for _ in 0..500 {
+                cx.executor().advance_clock(Duration::from_millis(50));
+                cx.run_until_parked();
+                if studio.read_with(cx, |studio, _| ready(studio)) {
+                    return;
                 }
-            })
-            .child(
-                div()
-                    .p(px(24.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(title(t("Studio"), 28.))
-                            .when(self.current.is_some(), |this| {
-                                this.child(
-                                    Button::new("import-other", t("Import another pack"), Kind::Glass)
-                                        .icon("upload_file")
-                                        .on_click(|_, window, cx| choose(window, cx)),
-                                )
-                            }),
-                    )
-                    .child(panel(cx).child(content))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(14.))
-                            .child(Self::coming(
-                                "group",
-                                t("Host a session"),
-                                t("Your computer becomes the server. Friends connect straight to you, and nothing passes through anyone else."),
-                                cx,
-                            ))
-                            .child(Self::coming(
-                                "arrow_forward",
-                                t("Join a session"),
-                                t("Connect to a friend who is hosting. You need the same pack file they have."),
-                                cx,
-                            )),
-                    ),
-            )
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("{what}");
+        };
+        let live = |studio: &Studio| studio.open.as_ref()?.live.as_ref()?.invite.clone();
+        wait(cx, "no invitation", &|studio| live(studio).is_some());
+        let code = studio.read_with(cx, |studio, _| live(studio).unwrap().0);
+        let sha256 = hash::sha256_file(&pack, &Progress::default()).unwrap();
+        let progress = Progress::default();
+        let mut theirs = Dub::open(&pack, &sha256, &dir.path().join("ben"), &progress).unwrap();
+        let key = trackcast_core::session::new_key().unwrap();
+        let me = Person {
+            id: trackcast_core::session::id_for(&key),
+            name: "Ben".into(),
+            picture: None,
+        };
+        let topic = Topic {
+            dir: theirs.dir.clone(),
+            sha256,
+            project: theirs.project.clone(),
+            board: theirs.board.clone(),
+            me: me.clone(),
+            key,
+        };
+        let ben = Session::join(topic, Invite::parse(&code).unwrap());
+        let other = theirs.project.characters[1].id;
+        ben.claim(other);
+        let their_line = theirs.project.clips[1].clone();
+        let take = theirs
+            .record(their_line.id, 2000, &voice(), &me.id)
+            .unwrap();
+        ben.record(take.clone());
+        wait(cx, "nothing came from the friend", &|studio| {
+            let board = &studio.open.as_ref().unwrap().dub.board;
+            board.cast.get(&other) == Some(&me.id) && board.takes.contains_key(&their_line.id)
+        });
+        // The line belongs to the friend now, so recording it does not even start.
+        cx.update_window(any, |_, window, cx| {
+            window.press("escape", cx);
+            window.click("all-lines", cx);
+            studio.update(cx, |studio, cx| {
+                studio.select(Some(their_line.id), cx);
+                studio.toggle_recording(cx);
+                assert!(!studio.is_recording());
+                assert_eq!(studio.taken_by(&their_line).unwrap().name, "Ben");
+            });
+            window.click("session", cx);
+            window.render_frame(cx);
+            window.click("leave-session", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        studio.read_with(cx, |studio, _| {
+            let open = studio.open.as_ref().unwrap();
+            assert!(open.live.is_none());
+            assert_eq!(open.dub.board.takes.len(), 2, "recordings stay afterwards");
+        });
+        assert!(crate::studio::recordings_in(&theirs.dir) >= 1);
     }
 }

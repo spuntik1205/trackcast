@@ -15,10 +15,12 @@ use std::{
 };
 use trackcast_core::{
     Project,
+    dub::Person,
     i18n::{self, Language, describe, t, tf},
     media::Quality,
     pack::PackKind,
     project::{new_id, write_atomic},
+    session,
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -27,6 +29,8 @@ pub struct Profile {
     pub name: String,
     pub picture: Option<PathBuf>,
     pub onboarded: bool,
+    /// Shows friends in a session that it is the same person again.
+    pub key: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -78,6 +82,11 @@ pub struct Settings {
     pub sidebar_collapsed: bool,
     /// `None` is the system's default device.
     pub output_device: Option<String>,
+    pub input_device: Option<String>,
+    /// How much later than wanted the sound is heard, such as with wireless headphones.
+    pub recording_delay_ms: u32,
+    /// How much of the original is left under recorded lines.
+    pub original_percent: u32,
     /// From 0 to 1.
     pub volume: f32,
     /// Lines of the video preview, at most.
@@ -103,6 +112,9 @@ impl Default for Settings {
             colored_characters: true,
             sidebar_collapsed: false,
             output_device: None,
+            input_device: None,
+            recording_delay_ms: 0,
+            original_percent: 10,
             volume: 1.,
             preview_height: 720,
             subtitles: true,
@@ -163,6 +175,10 @@ impl Store {
                 .context("This system has no folder for app data")?
                 .join("trackcast"),
         };
+        Self::at(root)
+    }
+
+    pub fn at(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(root.join("projects"))
             .with_context(|| format!("Could not create {}", root.display()))?;
         Ok(Self {
@@ -176,6 +192,28 @@ impl Store {
 
     pub fn save_profile(&self) -> Result<()> {
         write(&self.root.join("profile.json"), &self.profile)
+    }
+
+    /// The user as friends see them, and the key that proves it.
+    pub fn me(&mut self) -> Result<(Person, String)> {
+        if self.profile.key.is_empty() {
+            self.profile.key = session::new_key()?;
+            self.save_profile()?;
+        }
+        let key = self.profile.key.clone();
+        let mut me = Person {
+            id: session::id_for(&key),
+            name: self.profile.name.clone(),
+            picture: None,
+        };
+        let picture = self.profile.picture.as_deref();
+        if let Some(picture) = picture.and_then(|path| read_picture(path).ok()) {
+            let mut png = std::io::Cursor::new(Vec::new());
+            let small = picture.thumbnail_exact(96, 96).to_rgb8();
+            small.write_to(&mut png, image::ImageFormat::Png)?;
+            me.set_picture(png.get_ref());
+        }
+        Ok((me, key))
     }
 
     pub fn root(&self) -> &Path {
@@ -234,6 +272,11 @@ impl Store {
         self.root.join("covers").join(sha256)
     }
 
+    /// Holds the unpacked pack and everything recorded for it.
+    pub fn dub_dir(&self, sha256: &str) -> PathBuf {
+        self.root.join("dubs").join(sha256)
+    }
+
     /// Another running copy of the app may have changed the list since.
     fn reload_dubbings(&mut self) {
         if let Some(dubbings) = read_dubbings(&self.root) {
@@ -250,13 +293,27 @@ impl Store {
         write(&self.root.join("dubbings.json"), &self.dubbings)
     }
 
-    /// Forgets a dubbing. The pack file itself is left alone.
+    /// Deletes a dubbing with its recordings. The pack file itself is left alone.
     pub fn remove_dubbing(&mut self, sha256: &str) -> Result<()> {
         self.reload_dubbings();
         self.dubbings.retain(|d| d.sha256 != sha256);
         let _ = fs::remove_dir_all(self.cover_dir(sha256));
+        let _ = fs::remove_dir_all(self.dub_dir(sha256));
         write(&self.root.join("dubbings.json"), &self.dubbings)
     }
+}
+
+/// A name that every system accepts for a file.
+pub fn file_name(title: &str, extension: &str) -> String {
+    let safe = title.chars().map(|c| {
+        if "/\\:*?\"<>|".contains(c) || c.is_control() {
+            '_'
+        } else {
+            c
+        }
+    });
+    let safe: String = safe.take(80).collect();
+    format!("{}.{extension}", safe.trim_matches(['.', ' ']))
 }
 
 pub fn store(cx: &App) -> &Store {
@@ -321,6 +378,8 @@ fn read_settings(root: &Path) -> Option<Settings> {
     let mut settings: Settings = read_fields(&root.join("settings.json"))?;
     settings.volume = settings.volume.clamp(0., 1.);
     settings.preview_height = settings.preview_height.clamp(144, 2160);
+    settings.recording_delay_ms = settings.recording_delay_ms.min(1000);
+    settings.original_percent = settings.original_percent.min(100);
     settings.new_line_seconds = settings.new_line_seconds.clamp(1, 60);
     let (colors, usual) = (&mut settings.theme_colors, ThemeColors::default());
     for (color, usual) in [

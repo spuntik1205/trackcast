@@ -23,6 +23,7 @@ pub enum Shortcut {
     NextLine,
     AddLine,
     DeleteLine,
+    Record,
     ZoomIn,
     ZoomOut,
     ZoomFit,
@@ -35,7 +36,7 @@ pub enum Shortcut {
 pub type Chosen = BTreeMap<Shortcut, Vec<String>>;
 
 impl Shortcut {
-    pub const ALL: [Shortcut; 14] = [
+    pub const ALL: [Shortcut; 15] = [
         Shortcut::Play,
         Shortcut::PlayLine,
         Shortcut::Back,
@@ -44,6 +45,7 @@ impl Shortcut {
         Shortcut::NextLine,
         Shortcut::AddLine,
         Shortcut::DeleteLine,
+        Shortcut::Record,
         Shortcut::ZoomIn,
         Shortcut::ZoomOut,
         Shortcut::ZoomFit,
@@ -62,6 +64,7 @@ impl Shortcut {
             Shortcut::NextLine => t("Next line"),
             Shortcut::AddLine => t("Add line here"),
             Shortcut::DeleteLine => t("Delete line"),
+            Shortcut::Record => t("Record (in the studio)"),
             Shortcut::ZoomIn => t("Zoom in"),
             Shortcut::ZoomOut => t("Zoom out"),
             Shortcut::ZoomFit => t("Show the whole timeline"),
@@ -81,6 +84,7 @@ impl Shortcut {
             Shortcut::NextLine => &["down"],
             Shortcut::AddLine => &["n"],
             Shortcut::DeleteLine => &["delete", "backspace"],
+            Shortcut::Record => &["r"],
             // Not every keyboard has the same one of these within reach.
             Shortcut::ZoomIn => &["+", "="],
             Shortcut::ZoomOut => &["-"],
