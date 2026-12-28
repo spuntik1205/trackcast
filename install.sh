@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the newest release of Trackcast from GitHub for the current user, on Linux and
-# macOS. Run it again to update.
+# macOS. update.sh and uninstall.sh use it too.
 #
 #   curl -fsSL https://raw.githubusercontent.com/spuntik1205/trackcast/main/install.sh | bash
 #
@@ -12,10 +12,11 @@ DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 
 usage() {
     cat <<EOF
-Usage: install.sh [--version <1.2.3>] [--prefix <dir>] [--uninstall [--purge]]
+Usage: install.sh [--version <1.2.3>] [--prefix <dir>] [--update | --uninstall [--purge]]
 
   --version     install this version instead of the newest
   --prefix      Linux: put the program in <dir>/bin (default: ~/.local)
+  --update      only install if there is a newer version, in the place it is in now
   --uninstall   remove Trackcast
   --purge       with --uninstall, also delete projects and settings
 EOF
@@ -69,7 +70,7 @@ missing_libraries() {
 }
 
 install_linux() {
-    local files="$1" bin="$PREFIX/bin" escaped
+    local files="$1" version="$2" bin="$PREFIX/bin" escaped
     if [[ "$(LC_ALL=C ldd "$files/trackcast" 2>&1)" == *'version `GLIBC_'*'not found'* ]]; then
         fail "this system is too old for Trackcast. It needs glibc 2.35 or newer, as in Ubuntu 22.04 and Debian 12."
     fi
@@ -78,8 +79,10 @@ install_linux() {
     install -m 755 "$files/trackcast" "$bin/.trackcast.new"
     mv -f "$bin/.trackcast.new" "$bin/trackcast"
     escaped="$(printf '%s' "$bin" | sed 's/[&|]/\\&/g')"
-    sed "s|^Exec=trackcast|Exec=\"$escaped/trackcast\"|" "$files/trackcast.desktop" \
-        >"$DATA_HOME/applications/trackcast.desktop"
+    {
+        sed "s|^Exec=trackcast|Exec=\"$escaped/trackcast\"|" "$files/trackcast.desktop"
+        echo "X-Trackcast-Version=$version"
+    } >"$DATA_HOME/applications/trackcast.desktop"
     if [[ -f "$files/trackcast.png" ]]; then
         mkdir -p "$DATA_HOME/icons/hicolor/256x256/apps"
         install -m 644 "$files/trackcast.png" "$DATA_HOME/icons/hicolor/256x256/apps/trackcast.png"
@@ -203,15 +206,42 @@ offer_ffmpeg() {
     fi
 }
 
+# The menu entry knows the --prefix that was used.
+program_in_menu() {
+    local entry="$DATA_HOME/applications/trackcast.desktop"
+    [[ ! -f "$entry" ]] || sed -n 's/^Exec="\(\/.*\/bin\/trackcast\)" %f$/\1/p' "$entry"
+}
+
+# Says whether there is something to do. Nothing if the newest version is installed.
+wants_update() {
+    local newest="$1" entry="$DATA_HOME/applications/trackcast.desktop" program="" current=""
+    local app="$HOME/Applications/Trackcast.app"
+    if [[ "$OS" == Darwin ]]; then
+        [[ -d "$app" ]] || fail "Trackcast was not found in $HOME/Applications. Install it with install.sh first."
+        current="$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist" 2>/dev/null)" || current=""
+    else
+        program="$(program_in_menu)"
+        if [[ "$PREFIX_GIVEN" == 0 && -f "$program" ]]; then PREFIX="${program%/bin/trackcast}"; fi
+        [[ -f "$PREFIX/bin/trackcast" ]] ||
+            fail "Trackcast was not found in $PREFIX/bin. Install it with install.sh first."
+        # Version 1.0.0 did not write this down yet.
+        if [[ "$program" -ef "$PREFIX/bin/trackcast" ]]; then
+            current="$(sed -n 's/^X-Trackcast-Version=//p' "$entry")"
+        fi
+    fi
+    if [[ "$current" == "$newest" ]]; then
+        echo "Trackcast $current is the newest version."
+        return 1
+    fi
+    echo "Updating Trackcast ${current:+from $current }to $newest"
+}
+
 uninstall() {
     local data entry="$DATA_HOME/applications/trackcast.desktop" program="" other="" found=0
     case "$OS" in
         Linux)
             [[ ! -f "$PREFIX/bin/trackcast" ]] || found=1
-            # The menu entry knows the --prefix that was used.
-            if [[ -f "$entry" ]]; then
-                program="$(sed -n 's/^Exec="\(\/.*\/bin\/trackcast\)" %f$/\1/p' "$entry")"
-            fi
+            program="$(program_in_menu)"
             # A copy in another place than the given one stays, and the menu entry with it.
             if [[ "$PREFIX_GIVEN" == 1 && -f "$program" && ! "$program" -ef "$PREFIX/bin/trackcast" ]]; then
                 other="$program"
@@ -249,7 +279,7 @@ uninstall() {
 }
 
 main() {
-    local version="" remove=0 asset base
+    local version="" remove=0 update=0 asset base
     PREFIX_GIVEN=0
     [[ -z "${PREFIX:-}" ]] || PREFIX_GIVEN=1
     PREFIX="${PREFIX:-$HOME/.local}"
@@ -259,6 +289,7 @@ main() {
         case "$1" in
             --version) version="${2:?--version needs a value}"; version="${version#v}"; shift 2 ;;
             --prefix) PREFIX="${2:?--prefix needs a value}"; PREFIX_GIVEN=1; shift 2 ;;
+            --update) update=1; shift ;;
             --uninstall) remove=1; shift ;;
             --purge) PURGE=1; shift ;;
             -h | --help) usage; exit 0 ;;
@@ -266,6 +297,7 @@ main() {
         esac
     done
     [[ "$PURGE" == 0 || "$remove" == 1 ]] || fail "--purge only works together with --uninstall"
+    [[ "$update" == 0 || "$remove" == 0 ]] || fail "choose either --update or --uninstall"
     [[ "$PREFIX" == /* ]] || PREFIX="$PWD/$PREFIX"
     # These have a special meaning in the menu entry.
     [[ "$PREFIX" != *[\"\`\$\\%]* ]] || fail "--prefix cannot contain \" \` \$ \\ or %"
@@ -282,10 +314,11 @@ main() {
     fi
     [[ "$(id -u)" != 0 ]] || fail "run this as yourself, not as root"
     command -v curl >/dev/null || fail "curl is needed"
-    [[ "$OS" != Darwin ]] || need_build_tools
 
     [[ -n "$version" ]] || version="$(newest_version)"
     [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || fail "'$version' is not a version"
+    if [[ "$update" == 1 ]]; then wants_update "$version" || return 0; fi
+    [[ "$OS" != Darwin ]] || need_build_tools
     base="https://github.com/$REPO/releases/download/v$version"
     WORK="$(mktemp -d)"
     trap 'rm -rf "$WORK"' EXIT
@@ -303,7 +336,7 @@ main() {
     tar -xzf "$WORK/$asset" -C "$WORK/files"
     case "$OS" in
         Linux)
-            install_linux "$WORK/files"
+            install_linux "$WORK/files" "$version"
             offer_libraries
             ;;
         Darwin)

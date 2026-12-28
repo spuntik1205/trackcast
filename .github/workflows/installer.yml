@@ -3,7 +3,7 @@ name: Installer
 # Installs the newest release with install.sh, the way people do.
 on:
   push:
-    paths: [install.sh, .github/workflows/installer.yml]
+    paths: [install.sh, update.sh, uninstall.sh, .github/workflows/installer.yml]
   workflow_dispatch:
 
 permissions:
@@ -28,7 +28,9 @@ jobs:
           open "$app"
           sleep 15
           pgrep -fl Trackcast.app/Contents/MacOS/trackcast
-      - run: bash -s -- --uninstall < install.sh
+      - name: Update when there is nothing newer
+        run: ./update.sh | tee /dev/stderr | grep -q "is the newest version"
+      - run: ./uninstall.sh
       - run: test ! -e "$HOME/Applications/Trackcast.app"
 
   linux:
@@ -37,5 +39,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash < install.sh
       - run: test -x "$HOME/.local/bin/trackcast"
-      - run: bash -s -- --uninstall < install.sh
+      - name: Update when there is nothing newer
+        run: ./update.sh | tee /dev/stderr | grep -q "is the newest version"
+      - run: ./uninstall.sh
       - run: test ! -e "$HOME/.local/bin/trackcast"
