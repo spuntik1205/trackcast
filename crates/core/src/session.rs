@@ -5,7 +5,7 @@
 
 use crate::{
     Project,
-    dub::{Board, Person, Take, read_take, receive_take, save_board, take_path},
+    dub::{Board, Person, Take, put_aside, read_take, receive_take, save_board, take_path},
     i18n::t,
     net::{self, Line, Network},
     project::now,
@@ -17,7 +17,7 @@ use iroh::{Endpoint, EndpointId, SecretKey, Watcher as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc,
@@ -208,6 +208,10 @@ pub enum Event {
     State { board: Board, online: Vec<String> },
     /// The sound of a recording has arrived.
     Sound,
+    /// How many own recordings the host does not have yet, for a guest. At 0 they may leave.
+    Unsent(usize),
+    /// Own recordings gave way to those of others, and can be brought back.
+    Aside(usize),
     /// Whether friends can find this session, for the host.
     Findable(bool),
     /// The connection is gone, and being made again.
@@ -284,26 +288,22 @@ impl Session {
 
     pub fn host(topic: Topic, network: Network) -> Result<Self> {
         let code = Code::new()?;
-        let keys = code.keys();
-        let endpoint = net::open(network, Some(keys.host))?;
-
         let (commands, inputs) = channel();
         let (sender, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
-        net::spawn(tell_whether_findable(
-            endpoint.clone(),
-            network,
-            sender.clone(),
-        ));
         let gate = Gate {
-            endpoint,
-            secret: keys.secret,
+            dir: topic.dir.clone(),
             sha256: topic.sha256.clone(),
             hub: commands.clone(),
             stop: stop.clone(),
             guests: Arc::new(AtomicU64::new(0)),
         };
-        thread::spawn(move || gate.run());
+        let (asked, told) = (code.clone(), sender.clone());
+        thread::spawn(move || {
+            if let Err(error) = gate.open(&asked, network, &told) {
+                let _ = told.send(Event::Ended(Some(crate::i18n::describe(&error))));
+            }
+        });
         let hub = Hub {
             online: vec![topic.me.id.clone()],
             topic,
@@ -366,16 +366,22 @@ async fn tell_whether_findable(endpoint: Endpoint, network: Network, events: Sen
 enum Input {
     /// From the app that hosts, or that is a guest.
     Mine(Command),
-    Joined(u64, Person, Sender<Packet>),
+    Joined(u64, Person, Sender<Reply>),
     From(u64, Packet),
     Left(u64),
+}
+
+/// From the host to one guest.
+enum Reply {
+    Text(Text),
+    /// The sound of this recording, which is only read when it is its turn.
+    Sound(Take),
 }
 
 /// Lets in who has the code and the same pack.
 #[derive(Clone)]
 struct Gate {
-    endpoint: Endpoint,
-    secret: String,
+    dir: PathBuf,
     sha256: String,
     hub: Sender<Input>,
     stop: Arc<AtomicBool>,
@@ -384,12 +390,25 @@ struct Gate {
 }
 
 impl Gate {
-    fn run(self) {
+    fn open(self, code: &Code, network: Network, events: &Sender<Event>) -> Result<()> {
+        let keys = code.keys();
+        let endpoint = net::open(network, Some(keys.host))?;
+        let telling = tell_whether_findable(endpoint.clone(), network, events.clone());
+        let closed = endpoint.closed();
+        net::spawn(async move {
+            // It holds on to the endpoint, which would stay open otherwise.
+            let _ = closed.run_until(telling).await;
+        });
+        self.run(endpoint, keys.secret.into());
+        Ok(())
+    }
+
+    fn run(self, endpoint: Endpoint, secret: Arc<str>) {
         let mut next = 1;
         loop {
             let pause = Duration::from_millis(100);
             let incoming =
-                net::wait(async { tokio::time::timeout(pause, self.endpoint.accept()).await });
+                net::wait(async { tokio::time::timeout(pause, endpoint.accept()).await });
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -404,12 +423,12 @@ impl Gate {
                 continue;
             }
             self.guests.fetch_add(1, Ordering::Relaxed);
-            let (gate, id) = (self.clone(), next);
+            let (gate, id, secret) = (self.clone(), next, secret.clone());
             next += 1;
             thread::spawn(move || {
                 if let Some(line) = net::wait(Line::accept(incoming, MAX_GREETING)) {
                     // Somebody leaving is nothing to report.
-                    let _ = gate.serve(line, id);
+                    let _ = gate.serve(line, id, &secret);
                 }
                 let _ = gate.hub.send(Input::Left(id));
                 gate.guests.fetch_sub(1, Ordering::Relaxed);
@@ -420,10 +439,10 @@ impl Gate {
         while self.guests.load(Ordering::Relaxed) > 0 && Instant::now() < end {
             thread::sleep(Duration::from_millis(20));
         }
-        net::wait(self.endpoint.close());
+        net::wait(endpoint.close());
     }
 
-    fn serve(&self, mut line: Line, id: u64) -> Result<()> {
+    fn serve(&self, mut line: Line, id: u64, known: &str) -> Result<()> {
         let greeting = line.receive_within(Duration::from_secs(8))?;
         let Some(Packet::Text(Text::Hello {
             version,
@@ -436,7 +455,7 @@ impl Gate {
             bail!("no greeting");
         };
         // Comparing the digests says nothing about how much of a guess was right.
-        let known = Sha256::digest(&self.secret);
+        let known = Sha256::digest(known);
         let reason = if Sha256::digest(secret) != known {
             Some(Reason::WrongCode)
         } else if version != VERSION {
@@ -459,15 +478,38 @@ impl Gate {
         line.set_limit(MAX_MESSAGE);
         let (sender, outgoing) = channel();
         self.hub.send(Input::Joined(id, person, sender))?;
+        // What waits until there is room, so that nothing piles up for a slow connection.
+        let (mut state, mut sounds) = (None, VecDeque::<Take>::new());
+        // The pictures that this guest has.
+        let mut pictures = HashMap::new();
         loop {
             loop {
                 match outgoing.try_recv() {
-                    Ok(packet) => line.send(packet.to_bytes()?)?,
+                    // Only the newest one counts.
+                    Ok(Reply::Text(text @ Text::State { .. })) => state = Some(text),
+                    Ok(Reply::Text(text)) => line.send(Packet::Text(text).to_bytes()?)?,
+                    Ok(Reply::Sound(take)) => {
+                        if sounds.iter().all(|other| other.id != take.id) {
+                            sounds.push_back(take);
+                        }
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         line.close();
                         return Ok(());
                     }
+                }
+            }
+            if line.is_idle() {
+                if let Some(mut text) = state.take() {
+                    if let Text::State { board, .. } = &mut text {
+                        leave_out_known(&mut board.people, &mut pictures);
+                    }
+                    line.send(Packet::Text(text).to_bytes()?)?;
+                } else if let Some(take) = sounds.pop_front()
+                    && let Ok(wav) = std::fs::read(take_path(&self.dir, &take.id))
+                {
+                    line.send(Packet::Sound(take, Arc::new(wav)).to_bytes()?)?;
                 }
             }
             let message = line.receive()?;
@@ -478,11 +520,33 @@ impl Gate {
     }
 }
 
+/// Pictures are large, so each is only sent once. An empty one says that there is none.
+fn leave_out_known(people: &mut [Person], pictures: &mut HashMap<String, String>) {
+    for person in people {
+        let picture = person.picture.take().unwrap_or_default();
+        if pictures.get(&person.id) != Some(&picture) {
+            pictures.insert(person.id.clone(), picture.clone());
+            person.picture = Some(picture);
+        }
+    }
+}
+
+/// Puts the pictures back that were left out.
+fn fill_in_known(people: &mut [Person], pictures: &mut HashMap<String, String>) {
+    for person in people {
+        if let Some(picture) = person.picture.take() {
+            pictures.insert(person.id.clone(), picture);
+        }
+        let known = pictures.get(&person.id).filter(|known| !known.is_empty());
+        person.picture = known.cloned();
+    }
+}
+
 /// Decides what is true, and tells everyone.
 struct Hub {
     topic: Topic,
     online: Vec<String>,
-    guests: HashMap<u64, (String, Sender<Packet>)>,
+    guests: HashMap<u64, (String, Sender<Reply>)>,
     events: Sender<Event>,
 }
 
@@ -494,7 +558,7 @@ impl Hub {
             let changed = match input {
                 Input::Mine(Command::Leave) => {
                     for (_, guest) in self.guests.values() {
-                        let _ = guest.send(Packet::Text(Text::Bye));
+                        let _ = guest.send(Reply::Text(Text::Bye));
                     }
                     break;
                 }
@@ -527,11 +591,11 @@ impl Hub {
         }
     }
 
-    fn welcome(&mut self, id: u64, person: Person, guest: Sender<Packet>) -> bool {
+    fn welcome(&mut self, id: u64, person: Person, guest: Sender<Reply>) -> bool {
         if person.id == self.topic.me.id {
             // The same person cannot be here twice, such as with a copied data folder.
             let reason = Reason::Other;
-            let _ = guest.send(Packet::Text(Text::Rejected { reason }));
+            let _ = guest.send(Reply::Text(Text::Rejected { reason }));
             return false;
         }
         // They came back before the old connection was noticed to be gone.
@@ -549,6 +613,7 @@ impl Hub {
             board,
             project,
             dir,
+            me,
             ..
         } = &mut self.topic;
         match packet {
@@ -567,9 +632,7 @@ impl Hub {
             Packet::Text(Text::Need { takes }) => {
                 let takes: HashSet<String> = takes.into_iter().collect();
                 for take in board.takes.values().filter(|take| takes.contains(&take.id)) {
-                    if let Ok(wav) = std::fs::read(take_path(dir, &take.id)) {
-                        let _ = guest.send(Packet::Sound(take.clone(), Arc::new(wav)));
-                    }
+                    let _ = guest.send(Reply::Sound(take.clone()));
                 }
                 false
             }
@@ -581,7 +644,13 @@ impl Hub {
                     && board.may_record(project, take.clip, person)
                     && board.wants(&take);
                 if is_fine && receive_take(dir, &take.id, &wav).is_ok() {
-                    board.takes.insert(take.clip, take);
+                    let before = board.takes.insert(take.clip, take);
+                    // The host's own work is not lost when a friend speaks the line again.
+                    if let Some(own) = before.filter(|before| before.by == me.id)
+                        && put_aside(dir, vec![own]).is_ok()
+                    {
+                        let _ = self.events.send(Event::Aside(1));
+                    }
                     let _ = self.events.send(Event::Sound);
                     return true;
                 }
@@ -596,16 +665,23 @@ impl Hub {
         self.online
             .extend(self.guests.values().map(|(person, _)| person.clone()));
         self.online.sort();
+        // Whoever left without a trace is forgotten.
+        let board = &mut self.topic.board;
+        let (cast, takes, online) = (&board.cast, &board.takes, &self.online);
+        board.people.retain(|person| {
+            online.contains(&person.id)
+                || cast.values().any(|id| *id == person.id)
+                || takes.values().any(|take| take.by == person.id)
+        });
         let (board, online) = (self.topic.board.clone(), self.online.clone());
         if let Err(error) = save_board(&self.topic.dir, &board) {
             eprintln!("Could not save the session: {error:#}");
         }
-        let state = Packet::Text(Text::State {
-            board: board.clone(),
-            online: online.clone(),
-        });
         for (_, guest) in self.guests.values() {
-            let _ = guest.send(state.clone());
+            let _ = guest.send(Reply::Text(Text::State {
+                board: board.clone(),
+                online: online.clone(),
+            }));
         }
         let _ = self.events.send(Event::State { board, online });
     }
@@ -620,8 +696,23 @@ struct Guest {
     mine: BTreeMap<u32, Take>,
     /// Those that the host has taken over.
     confirmed: HashSet<String>,
+    /// Those from before it was known what the others have. They only fill gaps.
+    early: HashSet<String>,
+    /// What waits to be sent.
+    outbox: VecDeque<Take>,
+    /// What was done while the connection was gone.
+    later: Vec<Later>,
     asked: HashSet<String>,
+    pictures: HashMap<String, String>,
+    unsent: Option<usize>,
     was_in: bool,
+}
+
+enum Later {
+    Claim(u32),
+    Release(u32),
+    /// Only this very recording.
+    Remove(u32, String),
 }
 
 /// How a connection ended.
@@ -640,8 +731,13 @@ impl Guest {
     fn new(topic: Topic, events: Sender<Event>) -> Self {
         let own = topic.board.takes.iter();
         let own = own.filter(|(_, take)| take.by == topic.me.id);
-        let mine = own.map(|(clip, take)| (*clip, take.clone())).collect();
+        let mine: BTreeMap<_, _> = own.map(|(clip, take)| (*clip, take.clone())).collect();
         Self {
+            early: mine.values().map(|take| take.id.clone()).collect(),
+            outbox: VecDeque::new(),
+            later: Vec::new(),
+            pictures: HashMap::new(),
+            unsent: None,
             topic,
             events,
             mine,
@@ -710,7 +806,15 @@ impl Guest {
                     Ok(Input::Mine(Command::Leave)) | Err(RecvTimeoutError::Disconnected) => {
                         return None;
                     }
-                    Ok(Input::Mine(command)) => self.note(&command),
+                    Ok(Input::Mine(command)) => {
+                        let removed = self.note(&command);
+                        self.later.extend(match command {
+                            Command::Claim(character) => Some(Later::Claim(character)),
+                            Command::Release(character) => Some(Later::Release(character)),
+                            Command::Remove(clip) => removed.map(|id| Later::Remove(clip, id)),
+                            Command::Record(_) | Command::Leave => None,
+                        });
+                    }
                     Ok(_) => {}
                     Err(RecvTimeoutError::Timeout) => break,
                 }
@@ -718,12 +822,36 @@ impl Guest {
         }
     }
 
-    fn note(&mut self, command: &Command) {
+    /// Returns the recording that is given up.
+    fn note(&mut self, command: &Command) -> Option<String> {
         match command {
-            Command::Record(take) => _ = self.mine.insert(take.clip, take.clone()),
-            Command::Remove(clip) => _ = self.mine.remove(clip),
-            _ => {}
+            Command::Record(take) => {
+                match self.was_in {
+                    true => self.early.remove(&take.id),
+                    false => self.early.insert(take.id.clone()),
+                };
+                // One that was brought back is new again.
+                self.confirmed.remove(&take.id);
+                self.mine.insert(take.clip, take.clone());
+                None
+            }
+            Command::Remove(clip) => {
+                self.outbox.retain(|take| take.clip != *clip);
+                self.mine.remove(clip).map(|take| take.id)
+            }
+            _ => None,
         }
+    }
+
+    /// Whether the host should get this one, going by what they have.
+    fn fits(&self, board: &Board, take: &Take) -> bool {
+        let is_better = match self.early.contains(&take.id) {
+            true => !board.takes.contains_key(&take.clip),
+            false => board.wants(take),
+        };
+        is_better
+            && !self.confirmed.contains(&take.id)
+            && board.may_record(&self.topic.project, take.clip, &self.topic.me.id)
     }
 
     fn stay(&mut self, mut line: Line, secret: &str, inputs: &Receiver<Input>) -> Result<(), End> {
@@ -738,25 +866,56 @@ impl Guest {
             .to_bytes()?,
         )?;
         self.asked.clear();
+        self.outbox.clear();
         let mut is_in = false;
         loop {
             match inputs.try_recv() {
                 Ok(Input::Mine(Command::Leave)) | Err(TryRecvError::Disconnected) => {
+                    // The last recordings still go out, if the connection is fast enough.
+                    for take in std::mem::take(&mut self.outbox) {
+                        if let Ok(sound) = self.sound(take) {
+                            line.send(sound.to_bytes()?)?;
+                        }
+                    }
                     line.close();
                     return Ok(());
                 }
                 Ok(Input::Mine(command)) => {
                     self.note(&command);
-                    let packet = match command {
-                        Command::Claim(character) => Packet::Text(Text::Claim { character }),
-                        Command::Release(character) => Packet::Text(Text::Release { character }),
-                        Command::Remove(clip) => Packet::Text(Text::Remove { clip }),
-                        Command::Record(take) => self.sound(take)?,
+                    let text = match command {
+                        Command::Claim(character) => Text::Claim { character },
+                        Command::Release(character) => Text::Release { character },
+                        Command::Remove(clip) => Text::Remove { clip },
+                        Command::Record(take) => {
+                            // Before the first state, `mine` is enough.
+                            if is_in {
+                                self.outbox.retain(|other| other.clip != take.clip);
+                                self.outbox.push_back(take);
+                            }
+                            continue;
+                        }
                         Command::Leave => continue,
                     };
-                    line.send(packet.to_bytes()?)?;
+                    line.send(Packet::Text(text).to_bytes()?)?;
                 }
                 _ => {}
+            }
+            if line.is_idle()
+                && let Some(take) = self.outbox.pop_front()
+            {
+                let clip = take.clip;
+                match self.sound(take) {
+                    Ok(sound) => line.send(sound.to_bytes()?)?,
+                    // Its file is gone or damaged, so there is nothing to share.
+                    Err(_) => _ = self.mine.remove(&clip),
+                }
+            }
+            if is_in {
+                let is_unsent = |take: &&Take| !self.confirmed.contains(&take.id);
+                let unsent = self.mine.values().filter(is_unsent).count();
+                if self.unsent.replace(unsent) != Some(unsent) {
+                    let _ = self.events.send(Event::Unsent(unsent));
+                }
             }
             let message = line.receive()?;
             match message.and_then(|bytes| Packet::from_bytes(&bytes)) {
@@ -769,17 +928,30 @@ impl Guest {
                     )));
                 }
                 Some(Packet::Text(Text::State { mut board, online })) => {
+                    fill_in_known(&mut board.people, &mut self.pictures);
                     board.fit(&self.topic.project);
                     if !is_in {
                         (is_in, self.was_in) = (true, true);
-                        // What was recorded alone or while the connection was gone.
-                        for take in self.mine.values().cloned().collect::<Vec<_>>() {
-                            let may =
-                                board.may_record(&self.topic.project, take.clip, &self.topic.me.id);
-                            if may && board.wants(&take) {
-                                line.send(self.sound(take)?.to_bytes()?)?;
-                            }
+                        for later in std::mem::take(&mut self.later) {
+                            let text = match later {
+                                Later::Claim(character) => Text::Claim { character },
+                                Later::Release(character) => Text::Release { character },
+                                Later::Remove(clip, id) => {
+                                    if board.takes.get(&clip).is_none_or(|there| there.id != id) {
+                                        continue;
+                                    }
+                                    board.takes.remove(&clip);
+                                    Text::Remove { clip }
+                                }
+                            };
+                            line.send(Packet::Text(text).to_bytes()?)?;
                         }
+                        // What was recorded alone or while the connection was gone.
+                        let mine = self.mine.values();
+                        self.outbox = mine
+                            .filter(|take| self.fits(&board, take))
+                            .cloned()
+                            .collect();
                     }
                     self.settle(&mut board);
                     let missing = |take: &&Take| {
@@ -807,26 +979,27 @@ impl Guest {
         }
     }
 
-    /// Keeps own recordings on the board that the host cannot know of yet.
+    /// Keeps own recordings on the board that the host cannot know of yet, and puts those
+    /// aside that gave way to others.
     fn settle(&mut self, board: &mut Board) {
-        let (project, me) = (&self.topic.project, &self.topic.me.id);
-        self.mine.retain(|clip, take| {
-            if board
-                .takes
-                .get(clip)
-                .is_some_and(|there| there.id == take.id)
-            {
+        let mut aside = Vec::new();
+        for (clip, take) in std::mem::take(&mut self.mine) {
+            let there = board.takes.get(&clip);
+            if there.is_some_and(|there| there.id == take.id) {
                 self.confirmed.insert(take.id.clone());
-                return true;
+            } else if self.fits(board, &take) {
+                board.takes.insert(clip, take.clone());
+            } else {
+                self.outbox.retain(|other| other.id != take.id);
+                aside.push(take);
+                continue;
             }
-            // Replaced or removed by somebody, or not wanted at all.
-            let is_new = !self.confirmed.contains(&take.id);
-            let stays = is_new && board.may_record(project, *clip, me) && board.wants(take);
-            if stays {
-                board.takes.insert(*clip, take.clone());
-            }
-            stays
-        });
+            self.mine.insert(clip, take);
+        }
+        let count = aside.len();
+        if count > 0 && put_aside(&self.topic.dir, aside).is_ok() {
+            let _ = self.events.send(Event::Aside(count));
+        }
     }
 
     fn sound(&self, take: Take) -> Result<Packet> {
@@ -1021,6 +1194,187 @@ mod tests {
             ending(&ben_in).as_deref(),
             Some("The host has ended the session.")
         );
+    }
+
+    /// Waits for an event that fits.
+    fn hear(session: &Session, what: &str, fits: impl Fn(&Event) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match session.events.recv_timeout(left) {
+                Ok(event) if fits(&event) => return,
+                Ok(_) => {}
+                Err(_) => panic!("{what}: never happened"),
+            }
+        }
+    }
+
+    #[test]
+    fn joining_replaces_nothing_and_loses_nothing() {
+        let (mut ann, mut ben) = (User::new("Ann"), User::new("Ben"));
+        let hers = ann.say(0, 0.5, 1);
+        let (his, only_his) = (ben.say(0, 0.4, 1), ben.say(2, 0.3, 1));
+        let taken = ben.say(1, 0.2, 1);
+        // He recorded later, but she had it first and has also taken the other character.
+        let b = ann.dub.project.characters[1].id;
+        ann.dub.board.cast.insert(b, ann.me.id.clone());
+        let mut topic = ben.topic();
+        topic.board.takes.get_mut(&his.clip).unwrap().at += 100;
+        let (hosting, code) = host(&ann);
+        let ben_in = join(topic, &code);
+        let board = until(&hosting, "his line", |board, _| {
+            board.takes.contains_key(&only_his.clip)
+        });
+        assert_eq!(board.takes[&hers.clip], hers);
+        assert_eq!(board.takes.len(), 2);
+        hear(&ben_in, "aside", |event| matches!(event, Event::Aside(2)));
+        let board = until(&ben_in, "the same for him", |board, _| {
+            board.takes.len() == 2
+        });
+        assert_eq!(board.takes[&hers.clip], hers);
+        let aside: Vec<_> = crate::dub::read_aside(&ben.dub.dir);
+        assert!(ben.has(&his) && ben.has(&taken) && aside.len() == 2);
+
+        // He can still choose his own, and then she keeps hers aside.
+        ben.dub.board = board;
+        let again = ben.dub.bring_back(his.clip).unwrap();
+        ben_in.record(again.clone());
+        until(&hosting, "brought back", |board, _| {
+            board.takes[&his.clip].id == his.id
+        });
+        until(&ben_in, "for both", |board, _| {
+            board.takes[&his.clip] == again
+        });
+        let aside = crate::dub::read_aside(&ann.dub.dir);
+        assert_eq!(aside, [hers]);
+    }
+
+    #[test]
+    fn guests_can_leave_when_they_are_finished() {
+        let (ann, mut ben, eve) = (User::new("Ann"), User::new("Ben"), User::new("Eve"));
+        let (hosting, code) = host(&ann);
+        let ben_in = join(ben.topic(), &code);
+        until(&ben_in, "in", |_, online| online.len() == 2);
+        let b = ben.dub.project.characters[1].id;
+        ben_in.claim(b);
+        let first = ben.say(1, 0.3, 30);
+        ben_in.record(first.clone());
+        hear(&ben_in, "sending", |event| {
+            matches!(event, Event::Unsent(1))
+        });
+        hear(&ben_in, "sent", |event| matches!(event, Event::Unsent(0)));
+        assert!(ann.has(&first), "said to be there too early");
+        // Somebody in a hurry does not lose the last line either.
+        let last = ben.say(3, 0.4, 20);
+        ben_in.record(last.clone());
+        drop(ben_in);
+        let board = until(&hosting, "gone, with everything here", |board, online| {
+            online.len() == 1 && board.takes.len() == 2
+        });
+        assert!(ann.has(&last));
+        assert_eq!(board.cast[&b], ben.me.id);
+        assert!(board.person(&ben.me.id).is_some());
+        // The host goes on, others come later, and he can come back for the rest.
+        let eve_in = join(eve.topic(), &code);
+        eventually("all of it", || eve.has(&first) && eve.has(&last));
+        let mut eve = eve;
+        let hers = eve.say(0, 0.2, 1);
+        eve_in.record(hers.clone());
+        hear(&eve_in, "sent", |event| matches!(event, Event::Unsent(0)));
+        drop(eve_in);
+        ben.dub.board = board;
+        let _back = join(ben.topic(), &code);
+        eventually("the rest", || ben.has(&hers));
+    }
+
+    #[test]
+    fn what_happens_without_a_connection_counts_afterwards() {
+        let (ann, mut ben) = (User::new("Ann"), User::new("Ben"));
+        let (hosting, code) = host(&ann);
+        let ben_in = join(ben.topic(), &code);
+        until(&ben_in, "in", |_, online| online.len() == 2);
+        let takes: Vec<_> = [0, 1, 3]
+            .map(|line| ben.say(line, 0.1 * (line + 1) as f32, 1))
+            .into();
+        for take in &takes {
+            ben_in.record(take.clone());
+        }
+        until(&hosting, "all there", |board, _| board.takes.len() == 3);
+        until(&ben_in, "all there", |board, _| board.takes.len() == 3);
+        hear(&ben_in, "sent", |event| matches!(event, Event::Unsent(0)));
+        // The host's side drops the connection of its first guest.
+        hosting.commands.send(Input::Left(1)).unwrap();
+        hear(&ben_in, "lost", |event| matches!(event, Event::Lost));
+        hosting.remove(takes[0].clip);
+        ben_in.remove(takes[1].clip);
+        let b = ben.dub.project.characters[1].id;
+        ben_in.claim(b);
+        let meanwhile = ben.say(5, 0.2, 1);
+        ben_in.record(meanwhile.clone());
+        let right = |board: &Board, online: &[String]| {
+            let lines: Vec<u32> = board.takes.keys().copied().collect();
+            online.len() == 2
+                && lines == [takes[2].clip, meanwhile.clip]
+                && board.cast.get(&b) == Some(&ben.me.id)
+        };
+        until(&hosting, "back", right);
+        until(&ben_in, "back for him", right);
+        assert!(ann.has(&meanwhile));
+    }
+
+    #[test]
+    fn asking_again_and_again_does_not_pile_up() {
+        let mut ann = User::new("Ann");
+        let takes: Vec<_> = (0..4).map(|line| ann.say(line, 0.3, 20)).collect();
+        let (_hosting, code) = host(&ann);
+        let endpoint = net::open(Network::Inside, None).unwrap();
+        let (keys, stop) = (code.keys(), AtomicBool::new(false));
+        let mut line = Line::connect(&endpoint, keys.host.public(), MAX_MESSAGE, &stop).unwrap();
+        let ben = User::new("Ben");
+        let hello = Text::Hello {
+            version: VERSION,
+            secret: keys.secret,
+            sha256: ben.dub.sha256.clone(),
+            key: ben.key.clone(),
+            person: ben.me.clone(),
+        };
+        line.send(Packet::Text(hello).to_bytes().unwrap()).unwrap();
+        line.receive_within(Duration::from_secs(10)).unwrap();
+        for _ in 0..100 {
+            let takes = takes.iter().map(|take| take.id.clone()).collect();
+            let need = Packet::Text(Text::Need { takes });
+            line.send(need.to_bytes().unwrap()).unwrap();
+        }
+        thread::sleep(Duration::from_secs(2));
+        let mut sounds = 0;
+        while line.receive_within(Duration::from_secs(1)).is_ok() {
+            sounds += 1;
+        }
+        assert!((4..=12).contains(&sounds), "{sounds}");
+    }
+
+    #[test]
+    fn pictures_travel_once() {
+        let person = |id: &str, picture: Option<&str>| Person {
+            id: id.into(),
+            name: id.into(),
+            picture: picture.map(Into::into),
+        };
+        let (mut sent, mut known) = (HashMap::new(), HashMap::new());
+        let mut travel = |people: &[Person]| {
+            let mut people = people.to_vec();
+            leave_out_known(&mut people, &mut sent);
+            let pictures = people.iter().filter(|person| person.picture.is_some());
+            let count = pictures.count();
+            fill_in_known(&mut people, &mut known);
+            (count, people)
+        };
+        let both = [person("a", Some("A")), person("b", None)];
+        assert_eq!(travel(&both), (2, both.to_vec()));
+        assert_eq!(travel(&both), (0, both.to_vec()));
+        let changed = [person("a", None), person("b", Some("B"))];
+        assert_eq!(travel(&changed), (2, changed.to_vec()));
+        assert_eq!(travel(&changed), (0, changed.to_vec()));
     }
 
     #[test]

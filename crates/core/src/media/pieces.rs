@@ -168,7 +168,9 @@ impl Film<'_> {
             .args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "8"])
             .args(["-g", &gop, "-keyint_min", &gop, "-sc_threshold", "0"])
             .args(["-bf", "0", "-f", "h264", "-"]);
-        if self.info.audible.contains(&self.track) {
+        if self.info.has_jumps && self.track < self.info.audio.len() {
+            self.sound_to(&mut command);
+        } else if self.info.audible.contains(&self.track) {
             also_use(&mut command, &format!("0:a:{}", self.track));
         }
         run_for(&mut command, progress, |stdout| {
@@ -188,18 +190,23 @@ impl Film<'_> {
     }
 
     fn encode_sound(&self, progress: &Progress) -> Result<()> {
-        if self.track >= self.info.audio.len() {
+        // `split` does it for films with jumps, see there.
+        if self.track >= self.info.audio.len() || self.info.has_jumps {
             return Ok(());
         }
         let mut command = ffmpeg();
         video_input(&mut command, self.path);
-        map_audio(&mut command, self.info, self.track, &VORBIS);
-        command
-            .args(["-f", "ogg"])
-            .arg(input(&self.folder.join("sound.ogg")));
+        self.sound_to(&mut command);
         also_use(&mut command, "0:v:0");
         run_for(&mut command, progress, read_all)?;
         Ok(())
+    }
+
+    fn sound_to(&self, command: &mut Command) {
+        map_audio(command, self.info, self.track, &VORBIS);
+        command
+            .args(["-f", "ogg"])
+            .arg(input(&self.folder.join("sound.ogg")));
     }
 
     fn encode_pieces(
@@ -225,7 +232,8 @@ impl Film<'_> {
             .args(["-i", "pipe:0", "-map", "0:v:0"]);
         theora(&mut command);
         command
-            .args(["-f", "ogg", "-progress", "pipe:1"])
+            // Not Ogg, because FFmpeg before 9 would lose pictures that repeat the last one.
+            .args(["-f", "nut", "-progress", "pipe:1"])
             .arg(input(&self.folder.join(name(piece.number))));
         let h264 = piece.h264;
         let mut so_far = 0;
@@ -283,7 +291,7 @@ impl Film<'_> {
 }
 
 fn name(piece: usize) -> String {
-    format!("{piece}.ogv")
+    format!("{piece}.nut")
 }
 
 /// The pieces for FFmpeg's `concat`. It needs their durations, since Theora has no packets

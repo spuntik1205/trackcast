@@ -217,10 +217,13 @@ pub(crate) fn shorten(text: &mut String, max_chars: usize) {
 
 /// Writes next to the target and renames, so a crash never leaves half a file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, bytes)?;
-    fs::rename(&temporary, path)?;
-    Ok(())
+    // A name of its own, because two threads may be writing the same file.
+    let temporary = path.with_extension(format!("{}.tmp", new_id()));
+    let written = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    Ok(written?)
 }
 
 #[cfg(test)]

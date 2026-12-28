@@ -103,6 +103,8 @@ pub(crate) struct Line {
     incoming: Receiver<Vec<u8>>,
     /// The longest message that is taken.
     limit: Arc<AtomicUsize>,
+    /// How many messages have not been sent yet.
+    waiting: Arc<AtomicUsize>,
     sending: JoinHandle<()>,
 }
 
@@ -112,11 +114,13 @@ impl Line {
         let (outgoing, messages) = unbounded_channel();
         let (arrived, incoming) = channel(4);
         RUNTIME.spawn(read(receive, arrived, limit.clone()));
-        let sending = RUNTIME.spawn(write(connection, send, messages));
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let sending = RUNTIME.spawn(write(connection, send, messages, waiting.clone()));
         Self {
             outgoing,
             incoming,
             limit,
+            waiting,
             sending,
         }
     }
@@ -171,8 +175,14 @@ impl Line {
 
     /// Never waits, so two that send a lot at the same time do not block each other.
     pub(crate) fn send(&self, message: Vec<u8>) -> Result<()> {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
         let sent = self.outgoing.send(message);
         sent.map_err(|_| anyhow!(t("The connection to the host was lost.")))
+    }
+
+    /// Whether everything was sent. Large things wait for this, so that they do not pile up.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) == 0
     }
 
     /// The next message, or `None` if there is none at the moment.
@@ -237,6 +247,7 @@ async fn write(
     connection: Connection,
     mut send: SendStream,
     mut messages: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    waiting: Arc<AtomicUsize>,
 ) {
     let lost = connection.closed();
     tokio::pin!(lost);
@@ -252,6 +263,7 @@ async fn write(
         if send.write_all(&length).await.is_err() || send.write_all(&message).await.is_err() {
             return;
         }
+        waiting.fetch_sub(1, Ordering::Relaxed);
     }
     let _ = send.finish();
     // Closing at once would drop what is still on its way.

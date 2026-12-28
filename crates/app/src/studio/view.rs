@@ -16,7 +16,7 @@ use gpui_kit::{prelude::*, *};
 use std::time::Instant;
 use trackcast_core::{
     Clip,
-    dub::Person,
+    dub::{Output, Person},
     i18n::{self, t, tf},
     matching::{self, STEP_MS},
     subtitles::format_time,
@@ -246,9 +246,9 @@ impl Studio {
                         })),
                 )
                 .child(
-                    Button::new("export-dub", t("Export video"), Kind::Accent)
+                    Button::new("export-dub", t("Export"), Kind::Accent)
                         .icon("download")
-                        .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.ask_to_export(cx))),
                 ),
         )
     }
@@ -459,6 +459,7 @@ impl Studio {
             }
         });
         let text = clip.map(|clip| clip.text.clone()).unwrap_or_default();
+        let is_aside = clip.is_some_and(|clip| self.is_aside(clip.id));
         let may_remove = clip.is_some_and(|clip| self.may_remove(clip.id));
         let busy = recording.is_some();
         Some(
@@ -547,6 +548,17 @@ impl Studio {
                                     cx.new(|_| Tooltip(text.into())).into()
                                 })
                         }))
+                        .when(is_aside, |this| {
+                            this.child(
+                                IconButton::new(
+                                    "bring-back",
+                                    "schedule",
+                                    t("Use my other recording"),
+                                )
+                                .disabled(busy || taken.is_some())
+                                .on_click(cx.listener(|this, _, _, cx| this.bring_back(cx))),
+                            )
+                        })
                         .child(
                             IconButton::new("remove-take", "delete", t("Delete recording"))
                                 .shortcut(Shortcut::DeleteLine)
@@ -927,6 +939,40 @@ impl Studio {
                     cx,
                 ))
             }
+            Dialog::Export => {
+                let open = self.open.as_ref()?;
+                let sound = Button::new("export-sound", t("Only the sound"), Kind::Glass)
+                    .icon("music_note")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.export(Output::Sound, window, cx)),
+                    );
+                let video = Button::new("export-video", t("Whole video"), Kind::Accent)
+                    .icon("download")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.export(Output::Video, window, cx)),
+                    );
+                let missing = open.dub.project.clips.len() - open.dub.board.takes.len();
+                let missing = (missing > 0).then(|| {
+                    tf(
+                        "Lines that are not recorded yet: {}. The original will be heard there.",
+                        &[&missing],
+                    )
+                });
+                let free = open.free_characters();
+                let free = (missing.is_some() && !free.is_empty())
+                    .then(|| tf("Nobody has taken yet: {}", &[&free.join(", ")]));
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(t(
+                        "Save the film with your voices, or only everything that is heard in it.",
+                    ))
+                    .children(missing.map(|text| hint(text, cx)))
+                    .children(free.map(|text| hint(text, cx)));
+                let actions = vec![close(t("Cancel")), sound, video];
+                Some(dialog(t("Export"), 480., content, actions, window, cx))
+            }
             Dialog::Session => {
                 let open = self.open.as_ref()?;
                 match &open.live {
@@ -934,10 +980,11 @@ impl Studio {
                     Some(live) => {
                         let label = match live.session.is_host {
                             true => t("End session"),
+                            false if live.is_leaving => t("Leave without waiting"),
                             false => t("Leave session"),
                         };
                         let leave = Button::new("leave-session", label, Kind::Glass)
-                            .on_click(cx.listener(|this, _, _, cx| this.end_session(cx)));
+                            .on_click(cx.listener(|this, _, _, cx| this.leave_session(cx)));
                         let content = self.live_details(open, live, cx);
                         let actions = vec![leave, close(t("Close"))];
                         let heading = match live.is_in {
@@ -1041,17 +1088,21 @@ impl Studio {
 
     fn live_details(&self, open: &Open, live: &Live, cx: &App) -> Div {
         let s = scheme(cx);
-        let people = live
-            .online
-            .iter()
-            .filter_map(|id| open.dub.board.person(id));
-        let people = people.map(|person| {
+        let is_here = |id: &String| live.online.contains(id);
+        // Those who are here first, and then whoever has left something behind.
+        let (here, away): (Vec<_>, Vec<_>) = {
+            let people = open.dub.board.people.iter();
+            people.partition(|person| is_here(&person.id))
+        };
+        let people = here.into_iter().chain(away).map(|person| {
             let is_me = person.id == open.me.id;
+            let is_away = !is_here(&person.id);
             div()
                 .h(px(38.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
+                .when(is_away, |this| this.opacity(0.6))
                 .child(Self::face(open, person, 28., cx))
                 .child(
                     div()
@@ -1062,7 +1113,27 @@ impl Studio {
                         .child(person.name.clone()),
                 )
                 .when(is_me, |this| this.child(chip(t("You"), false, cx)))
+                .when(is_away, |this| {
+                    this.child(chip(t("Not here now"), false, cx))
+                })
         });
+        let about_leaving = if live.session.is_host {
+            t("Friends can leave as soon as they are finished, and you keep their recordings. Only you have to stay.").to_string()
+        } else if !live.is_in {
+            t("Connecting…").to_string()
+        } else if live.is_leaving {
+            tf(
+                "Leaving as soon as the host has your last recordings: {}",
+                &[&live.unsent],
+            )
+        } else if live.unsent > 0 {
+            tf("Recordings on their way to the host: {}", &[&live.unsent])
+        } else {
+            t("The host has everything you recorded, so you can leave whenever you are finished. With the same code you can come back for the lines of the others.").to_string()
+        };
+        let free = open.free_characters();
+        let free = (live.is_in && !free.is_empty())
+            .then(|| tf("Nobody has taken yet: {}", &[&free.join(", ")]));
         let code = live.session.code.to_string();
         let code = live.session.is_host.then(|| {
             div()
@@ -1097,8 +1168,27 @@ impl Studio {
                     .overflow_y_scroll()
                     .children(people),
             )
+            .children(free.map(|text| hint(text, cx)))
+            .child(div().text_size(px(13.)).child(about_leaving))
             .child(self.pack_code(open, cx))
     }
+}
+
+/// Something to know, which does not stop anybody.
+fn hint(text: String, cx: &App) -> Div {
+    let s = scheme(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(12.))
+        .py(px(9.))
+        .rounded(px(10.))
+        .bg(s.control)
+        .text_size(px(13.))
+        .text_color(s.text)
+        .child(icon("info", 18., s.text_secondary))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// The original above and the voice below, so that they can be compared while speaking.

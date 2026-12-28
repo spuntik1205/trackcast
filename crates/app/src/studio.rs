@@ -25,7 +25,7 @@ use std::{
 };
 use trackcast_core::{
     Clip, Progress,
-    dub::{Board, Dub, Person, Sounds, read_take},
+    dub::{Board, Dub, Lock, Output, Person, Sounds, Take, read_aside, read_take},
     hash,
     i18n::{Language, describe, t, tf},
     matching::{self, STEP_MS},
@@ -64,6 +64,9 @@ struct Open {
     take: Option<(String, Vec<f32>)>,
     /// Pictures of other people, next to the text they were made from.
     faces: HashMap<String, (String, Option<Arc<RenderImage>>)>,
+    /// Own recordings that gave way to those of others.
+    aside: Vec<Take>,
+    _lock: Lock,
 }
 
 /// A running session.
@@ -75,6 +78,13 @@ struct Live {
     /// A guest is in once the first state has come.
     is_in: bool,
     is_lost: bool,
+    /// For a guest: how many own recordings the host does not have yet.
+    unsent: usize,
+    /// Leaves as soon as everything has arrived.
+    is_leaving: bool,
+    /// What was said already, as once is enough.
+    told_finished: bool,
+    told_free: bool,
     _events: Task<()>,
 }
 
@@ -88,6 +98,8 @@ struct Recording {
     is_playing: bool,
     /// When the film was at `from_ms`, as told again and again.
     began: Vec<Instant>,
+    /// When the film came to the end of the line.
+    ended: Option<Instant>,
 }
 
 struct Job {
@@ -101,6 +113,7 @@ enum Dialog {
     Session,
     /// Give up the recording of this line?
     Remove(u32),
+    Export,
 }
 
 pub struct Studio {
@@ -157,15 +170,22 @@ impl Studio {
         let job = cx.background_spawn({
             let progress = progress.clone();
             async move {
+                let before = known.clone();
                 let dubbing = match known {
                     // It was unpacked before, so the file itself is not needed any more.
                     Some(known) if !path.exists() && dubs.join(&known.sha256).is_dir() => known,
                     _ => read_pack(path, covers, &progress)?,
                 };
                 let dir = dubs.join(&dubbing.sha256);
-                let dub = Dub::open(&dubbing.path, &dubbing.sha256, &dir, &progress)?;
+                let lock = Lock::new(&dir)?;
+                let is_new = !dir.join("board.json").exists();
+                let mut dub = Dub::open(&dubbing.path, &dubbing.sha256, &dir, &progress)?;
+                // The file was replaced, such as after a correction in the editor.
+                let carried = before
+                    .filter(|before| is_new && before.sha256 != dubbing.sha256)
+                    .and_then(|before| dub.carry_over(&dubs.join(before.sha256)).ok());
                 let info = media::probe_for(&dub.project.video, &progress);
-                Ok::<_, anyhow::Error>((dubbing, dub, info))
+                Ok::<_, anyhow::Error>((dubbing, dub, info, lock, carried))
             }
         });
         let task = cx.spawn(async move |this, cx| {
@@ -173,7 +193,7 @@ impl Studio {
             let _ = this.update(cx, |this, cx| {
                 this.checking = None;
                 match result {
-                    Ok((mut dubbing, dub, info)) => {
+                    Ok((mut dubbing, dub, info, lock, carried)) => {
                         dubbing.modified = now();
                         if let Err(error) = cx.global_mut::<Store>().put_dubbing(dubbing) {
                             notify(
@@ -181,7 +201,16 @@ impl Studio {
                                 cx,
                             );
                         }
-                        this.show(dub, info, cx);
+                        this.show(dub, info, lock, cx);
+                        if let Some((came, stayed @ 1..)) = carried {
+                            notify(
+                                tf(
+                                    "The pack has changed. Recordings taken over: {}. No longer fitting: {}.",
+                                    &[&came, &stayed],
+                                ),
+                                cx,
+                            );
+                        }
                     }
                     Err(error) => notify(describe(&error), cx),
                 }
@@ -192,7 +221,13 @@ impl Studio {
         cx.notify();
     }
 
-    fn show(&mut self, mut dub: Dub, info: Result<media::MediaInfo>, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        mut dub: Dub,
+        info: Result<media::MediaInfo>,
+        lock: Lock,
+        cx: &mut Context<Self>,
+    ) {
         let (me, key) = match cx.global_mut::<Store>().me() {
             Ok(me) => me,
             Err(error) => return notify(describe(&error), cx),
@@ -218,6 +253,8 @@ impl Studio {
             }
         };
         self.open = Some(Open {
+            aside: read_aside(&dub.dir),
+            _lock: lock,
             dub,
             me,
             key,
@@ -299,6 +336,8 @@ impl Studio {
             open.dub.board.meet(me.clone());
             open.me = me;
         }
+        // So may the volume of the original.
+        self.set_voices(None, cx);
         cx.notify();
     }
 
@@ -310,12 +349,14 @@ impl Studio {
     /// Called before the app ends. Returns how long the rest needs to finish.
     pub fn quit(&mut self) -> Duration {
         let exports = self.job.take().map(|job| job.progress.cancel()).is_some();
-        let live = self.open.take().is_some_and(|open| open.live.is_some());
-        match (exports, live) {
-            (true, _) => Duration::from_millis(1500),
-            (_, true) => Duration::from_millis(400),
-            _ => Duration::ZERO,
-        }
+        let unsent = self.open.take().and_then(|open| Some(open.live?.unsent));
+        let rest = match unsent {
+            Some(0) => 400,
+            // The last recordings go out while the session closes.
+            Some(_) => 3000,
+            None => 0,
+        };
+        Duration::from_millis(rest.max(if exports { 1500 } else { 0 }))
     }
 
     // Lines
@@ -484,6 +525,7 @@ impl Studio {
             Ok(microphone) => microphone,
             Err(error) => return notify(describe(&error), cx),
         };
+        self.warn_of_free(cx);
         self.set_voices(Some(clip.id), cx);
         let from_ms = clip.start_ms.saturating_sub(LEAD);
         self.with_player(cx, |player, cx| {
@@ -499,6 +541,7 @@ impl Studio {
                 from_ms,
                 is_playing: false,
                 began: Vec::new(),
+                ended: None,
             });
         }
         cx.notify();
@@ -510,6 +553,7 @@ impl Studio {
         if cfg!(test) {
             return;
         }
+        let late = store(cx).settings.recording_delay_ms as u64;
         let player = self.player().cloned();
         let Some(recording) = self.open.as_mut().and_then(|open| open.recording.as_mut()) else {
             return;
@@ -529,11 +573,17 @@ impl Studio {
         let Some(player) = player else {
             return;
         };
-        if let Some((began, _)) = player.read(cx).began() {
-            recording.began.push(began);
+        if let Some((began, start_ms)) = player.read(cx).began() {
+            // It starts anew in the middle when the headphones are gone.
+            let into = Duration::from_millis(start_ms.saturating_sub(recording.from_ms));
+            recording.began.extend(began.checked_sub(into));
         }
         if !player.read(cx).is_playing() {
-            self.stop_recording(true, cx);
+            // What is spoken to a film that is heard late also ends late.
+            let ended = *recording.ended.get_or_insert_with(Instant::now);
+            if ended.elapsed() >= Duration::from_millis(late + 50) {
+                self.stop_recording(true, cx);
+            }
         }
     }
 
@@ -596,6 +646,35 @@ impl Studio {
         self.board_changed(cx);
     }
 
+    /// Whether there is an own recording of this line that gave way to another.
+    fn is_aside(&self, clip: u32) -> bool {
+        let open = self.open.as_ref();
+        open.is_some_and(|open| open.aside.iter().any(|take| take.clip == clip))
+    }
+
+    /// Chooses the own recording again that gave way.
+    fn bring_back(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = self.clip().cloned() else {
+            return;
+        };
+        if self.taken_by(&clip).is_some() || self.is_recording() {
+            return;
+        }
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        match open.dub.bring_back(clip.id) {
+            Ok(take) => {
+                if let Some(live) = &open.live {
+                    live.session.record(take);
+                }
+            }
+            Err(error) => notify(describe(&error), cx),
+        }
+        open.aside = read_aside(&open.dub.dir);
+        self.board_changed(cx);
+    }
+
     /// Whether the user may delete this line's recording.
     fn may_remove(&self, clip: u32) -> bool {
         self.open.as_ref().is_some_and(|open| {
@@ -612,6 +691,20 @@ impl Studio {
             && let Err(error) = open.dub.save()
         {
             notify(tf("Could not save: {}", &[&describe(&error)]), cx);
+        }
+    }
+
+    /// Says once in a session that nobody speaks some characters. That stops nobody.
+    fn warn_of_free(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let free = open.free_characters();
+        if let Some(live) = open.live.as_mut().filter(|live| !live.told_free)
+            && !free.is_empty()
+        {
+            live.told_free = true;
+            notify(tf("Nobody has taken yet: {}", &[&free.join(", ")]), cx);
         }
     }
 
@@ -681,19 +774,71 @@ impl Studio {
                 is_findable: false,
                 is_in,
                 is_lost: false,
+                unsent: 0,
+                is_leaving: false,
+                told_finished: false,
+                told_free: false,
                 _events: events,
             });
         }
         cx.notify();
     }
 
+    /// Leaves once the host has everything, or at once when asked a second time.
+    fn leave_session(&mut self, cx: &mut Context<Self>) {
+        self.stop_recording(false, cx);
+        if let Some(live) = self.open.as_mut().and_then(|open| open.live.as_mut())
+            && live.unsent > 0
+            && !live.is_leaving
+        {
+            live.is_leaving = true;
+            return cx.notify();
+        }
+        self.end_session(cx);
+    }
+
     fn end_session(&mut self, cx: &mut Context<Self>) {
         self.stop_recording(false, cx);
-        if let Some(open) = &mut self.open {
-            open.live = None;
-        }
         self.dialog = None;
+        self.refocus = true;
+        self.session_over(cx);
+    }
+
+    fn session_over(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.open
+            && open.live.take().is_some()
+        {
+            // What has not arrived will not come any more.
+            if let Err(error) = open.dub.drop_missing() {
+                notify(tf("Could not save: {}", &[&describe(&error)]), cx);
+            }
+            self.board_changed(cx);
+        }
         cx.notify();
+    }
+
+    /// Tells guests that they are done, or takes them out if they wanted to leave.
+    fn check_finished(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let is_done = open.is_done();
+        let Some(live) = open.live.as_mut() else {
+            return;
+        };
+        if live.session.is_host || !live.is_in || live.unsent > 0 {
+            return;
+        }
+        if live.is_leaving {
+            self.end_session(cx);
+            notify(t("You have left. The host has all of your recordings."), cx);
+        } else if is_done && !live.told_finished {
+            live.told_finished = true;
+            notify(
+                t("All of your lines are done, and the host has them. You can leave now."),
+                cx,
+            );
+        }
     }
 
     /// Takes in what the session has to tell. False once it is over.
@@ -730,6 +875,17 @@ impl Studio {
                     }
                 }
                 Event::Sound => board_changed = true,
+                Event::Unsent(count) => live.unsent = count,
+                Event::Aside(count) => {
+                    open.aside = read_aside(&open.dub.dir);
+                    notify(
+                        tf(
+                            "Others had recorded some of the same lines. Your recordings that were put aside: {}. You can choose them again at the line.",
+                            &[&count],
+                        ),
+                        cx,
+                    );
+                }
                 Event::Findable(findable) => live.is_findable = findable,
                 Event::Lost => {
                     live.is_lost = true;
@@ -737,7 +893,7 @@ impl Studio {
                 }
                 Event::Ended(reason) => {
                     // What was recorded stays, so a recording can go on.
-                    open.live = None;
+                    self.session_over(cx);
                     if let Some(reason) = reason {
                         notify(reason, cx);
                     }
@@ -750,7 +906,8 @@ impl Studio {
         if board_changed {
             self.board_changed(cx);
         }
-        true
+        self.check_finished(cx);
+        self.open.as_ref().is_some_and(|open| open.live.is_some())
     }
 
     fn board_changed(&mut self, cx: &mut Context<Self>) {
@@ -765,7 +922,8 @@ impl Studio {
 
     // Exporting
 
-    fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks what to export, and shows what is still missing.
+    fn ask_to_export(&mut self, cx: &mut Context<Self>) {
         let Some(open) = &self.open else {
             return;
         };
@@ -774,11 +932,19 @@ impl Studio {
         }
         self.stop_recording(false, cx);
         self.pause(cx);
+        self.dialog = Some(Dialog::Export);
+        cx.notify();
+    }
+
+    fn export(&mut self, output: Output, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.refocus = true;
+        cx.notify();
         let Some(open) = &self.open else {
             return;
         };
         let folder = store(cx).export_folder();
-        let name = crate::store::file_name(&open.dub.project.title, "mp4");
+        let name = crate::store::file_name(&open.dub.project.title, output.extension());
         let target = cx.prompt_for_new_path(&folder, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let mut target = match target.await {
@@ -790,8 +956,9 @@ impl Studio {
                 _ => return,
             };
             let mut exists = false;
-            if target.extension().is_none_or(|e| e != "mp4") {
-                target.as_mut_os_string().push(".mp4");
+            if target.extension().is_none_or(|e| e != output.extension()) {
+                let extension = format!(".{}", output.extension());
+                target.as_mut_os_string().push(extension);
                 // The file dialog could not have asked about this name.
                 exists = target.exists();
             }
@@ -800,13 +967,13 @@ impl Studio {
                     let name = target.display();
                     return notify(tf("{} already exists. Choose another name.", &[&name]), cx);
                 }
-                this.export_to(target, cx)
+                this.export_to(output, target, cx)
             });
         })
         .detach();
     }
 
-    fn export_to(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+    fn export_to(&mut self, output: Output, target: PathBuf, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_ref().filter(|_| self.job.is_none()) else {
             return;
         };
@@ -818,7 +985,7 @@ impl Studio {
         let label = tf("Exporting “{}”…", &[&open.dub.project.title]);
         let work = cx.background_spawn({
             let (dub, target, progress) = (open.dub.clone(), target.clone(), progress.clone());
-            async move { dub.export(&target, rest, &progress) }
+            async move { dub.export(output, &target, rest, &progress) }
         });
         let _task = cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -848,6 +1015,12 @@ impl Studio {
             return;
         }
         if self.is_recording() {
+            // Holding a key down is not pressing it again.
+            if event.is_held {
+                return cx.stop_propagation();
+            }
+            // Otherwise a focused button would be pressed as well when the key is let go.
+            window.focus(&self.focus, cx);
             match key.key.as_str() {
                 "escape" => self.stop_recording(false, cx),
                 "space" | "enter" => self.stop_recording(true, cx),
@@ -869,6 +1042,7 @@ impl Studio {
             return;
         }
         match shortcut {
+            Shortcut::Record if event.is_held => {}
             Shortcut::Record => self.toggle_recording(cx),
             Shortcut::Play => self.toggle_play(cx),
             Shortcut::PlayLine => self.play_line(cx),
@@ -901,6 +1075,28 @@ impl Open {
             me: self.me.clone(),
             key: self.key.clone(),
         }
+    }
+
+    /// The names of those with lines that nobody speaks.
+    fn free_characters(&self) -> Vec<String> {
+        let (project, cast) = (&self.dub.project, &self.dub.board.cast);
+        let is_free = |who: &&trackcast_core::Character| {
+            !cast.contains_key(&who.id) && project.clips.iter().any(|c| c.character == who.id)
+        };
+        let free = project.characters.iter().filter(is_free);
+        free.map(|who| who.name.clone()).collect()
+    }
+
+    /// Whether all lines of the user's characters are recorded, and there are any.
+    fn is_done(&self) -> bool {
+        let Board { cast, takes, .. } = &self.dub.board;
+        let clips = self.dub.project.clips.iter();
+        let mut mine = clips.filter(|c| cast.get(&c.character) == Some(&self.me.id));
+        let first = mine.next();
+        first.is_some_and(|first| {
+            let is_recorded = |clip: &Clip| takes.contains_key(&clip.id);
+            is_recorded(first) && mine.all(is_recorded)
+        })
     }
 
     /// The selected line and what is around it.
@@ -1229,6 +1425,170 @@ mod tests {
         assert!(crate::studio::recordings_in(&theirs.dir) >= 1);
     }
 
+    /// The user is the guest here, and leaves in the middle of sending.
+    #[gpui_kit::test]
+    fn a_guest_can_leave_when_finished(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let pack = make_pack(dir.path());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut store = Store::at(dir.path().join("data")).unwrap();
+            store.profile.name = "Ann".into();
+            store.settings.animations = false;
+            cx.set_global(store);
+            cx.set_global(Snackbar::default());
+            theme::apply(WindowAppearance::Dark, cx);
+        });
+        let mut content = None;
+        let window = cx.open_window(size(px(1200.), px(800.)), |window, cx| {
+            let studio = cx.new(|cx| Studio::new(window, cx));
+            content = Some(studio.clone());
+            Root::new(studio, window, cx)
+        });
+        let studio = content.unwrap();
+        studio.update(cx, |studio, _| studio.network = Network::Inside);
+        let any = window.into();
+        studio.update(cx, |studio, cx| studio.open(pack.clone(), cx));
+        cx.run_until_parked();
+
+        let sha256 = hash::sha256_file(&pack, &Progress::default()).unwrap();
+        let progress = Progress::default();
+        let mut ben = Dub::open(&pack, &sha256, &dir.path().join("ben"), &progress).unwrap();
+        let key = trackcast_core::session::new_key().unwrap();
+        let me = Person {
+            id: trackcast_core::session::id_for(&key),
+            name: "Ben".into(),
+            picture: None,
+        };
+        let clips = ben.project.clips.clone();
+        let his = ben.record(clips[0].id, 0, &voice(), &me.id).unwrap();
+        let topic = Topic {
+            dir: ben.dir.clone(),
+            sha256,
+            project: ben.project.clone(),
+            board: ben.board.clone(),
+            me,
+            key,
+        };
+        let hosting = Session::host(topic, Network::Inside).unwrap();
+        // Ann has recorded the same line alone, which must not get lost.
+        let quiet = |by: f32| Voice {
+            rate: RATE,
+            samples: voice().samples.iter().map(|s| s * by).collect(),
+        };
+        studio.update(cx, |studio, cx| {
+            studio.keep(clips[0].id, 0, quiet(0.5), cx);
+            studio.board_changed(cx);
+        });
+        let alone = studio.read_with(cx, |studio, _| {
+            let open = studio.open.as_ref().unwrap();
+            open.dub.board.takes[&clips[0].id].id.clone()
+        });
+        cx.update_window(any, |_, window, cx| {
+            window.click("session", cx);
+            window.render_frame(cx);
+            let code = hosting.code.to_string().to_lowercase();
+            studio.update(cx, |studio, cx| {
+                let input = studio.code.clone();
+                input.update(cx, |input, cx| input.set_value(code, window, cx));
+            });
+            window.render_frame(cx);
+            window.click("join", cx);
+        })
+        .unwrap();
+        let wait = |cx: &mut TestAppContext, what: &str, ready: &dyn Fn(&Studio) -> bool| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(60) {
+                cx.executor().advance_clock(Duration::from_millis(50));
+                cx.run_until_parked();
+                if studio.read_with(cx, |studio, _| ready(studio)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("{what}");
+        };
+        wait(cx, "did not get in", &|studio| {
+            let open = studio.open.as_ref().unwrap();
+            open.live.as_ref().is_some_and(|live| live.is_in) && open.aside.len() == 1
+        });
+        let other = ben.project.characters[1].id;
+        studio.update(cx, |studio, cx| {
+            let open = studio.open.as_ref().unwrap();
+            assert_eq!(open.dub.board.takes[&clips[0].id].id, his.id);
+            assert_eq!(open.free_characters().len(), 2);
+            assert!(!open.is_done());
+            studio.toggle_role(other, cx);
+            studio.select(Some(clips[0].id), cx);
+            studio.warn_of_free(cx);
+        });
+        wait(cx, "did not get the role", &|studio| {
+            studio.open.as_ref().unwrap().dub.board.cast.len() == 1
+        });
+        // The own one from before is chosen again, and then the rest is recorded.
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("bring-back", cx);
+        })
+        .unwrap();
+        studio.update(cx, |studio, cx| {
+            for (index, clip) in [&clips[1], &clips[3]].into_iter().enumerate() {
+                let level = 0.6 + index as f32 * 0.1;
+                studio.keep(clip.id, clip.start_ms, quiet(level), cx);
+            }
+            studio.board_changed(cx);
+            assert!(studio.open.as_ref().unwrap().is_done());
+        });
+        wait(cx, "nothing is on its way", &|studio| {
+            let live = studio.open.as_ref().unwrap().live.as_ref();
+            live.is_some_and(|live| live.unsent > 0 || live.told_finished)
+        });
+        cx.update_window(any, |_, window, cx| {
+            window.click("session", cx);
+            window.render_frame(cx);
+            window.click("leave-session", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        wait(cx, "did not leave", &|studio| {
+            studio.open.as_ref().unwrap().live.is_none()
+        });
+        let end = Instant::now() + Duration::from_secs(20);
+        let board = loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if let Event::State { board, online } = hosting.events.recv_timeout(left).unwrap()
+                && online.len() == 1
+                && board.takes.len() == 3
+            {
+                break board;
+            }
+        };
+        assert_eq!(board.takes[&clips[0].id].id, alone);
+        for take in board.takes.values() {
+            read_take(&ben.dir, &take.id).unwrap();
+        }
+        // Afterwards everything is still here, and can be exported in either way.
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("export-dub", cx);
+            window.render_frame(cx);
+            studio.read_with(cx, |studio, _| {
+                assert!(studio.dialog == Some(Dialog::Export));
+                assert_eq!(studio.open.as_ref().unwrap().dub.board.takes.len(), 3);
+            });
+        })
+        .unwrap();
+        for output in [Output::Sound, Output::Video] {
+            let target = dir.path().join(format!("dub.{}", output.extension()));
+            studio.update(cx, |studio, cx| {
+                studio.export_to(output, target.clone(), cx)
+            });
+            wait(cx, "was not exported", &|studio| studio.job.is_none());
+            assert!(target.metadata().unwrap().len() > 1000, "{output:?}");
+        }
+    }
+
     /// Draws the studio into files, to be looked at:
     /// `TRACKCAST_PICTURES=folder TRACKCAST_FILM=film.mp4 cargo test pictures -- --ignored`
     #[test]
@@ -1351,10 +1711,67 @@ mod tests {
                         from_ms,
                         is_playing: true,
                         began: vec![began],
+                        ended: None,
                     });
                 })
             });
             picture(&mut cx, name);
         }
+        // Dialogs, first alone and then as a host whom a friend has left.
+        let show = |cx: &mut HeadlessAppContext, dialog: Dialog| {
+            cx.update(|cx| {
+                studio.update(cx, |studio, cx| {
+                    studio.open.as_mut().unwrap().recording = None;
+                    studio.dialog = Some(dialog);
+                    cx.notify();
+                })
+            })
+        };
+        show(&mut cx, Dialog::Export);
+        picture(&mut cx, "export");
+        cx.update(|cx| {
+            studio.update(cx, |studio, cx| {
+                studio.network = Network::Inside;
+                studio.host(cx);
+                let ben = Person {
+                    id: "12".repeat(16),
+                    name: "Ben".into(),
+                    picture: None,
+                };
+                let open = studio.open.as_mut().unwrap();
+                let me = open.me.id.clone();
+                open.dub.board.meet(ben.clone());
+                open.dub.board.cast.clear();
+                open.dub.board.cast.insert(who[0], ben.id);
+                let clip = open.dub.project.clips[0].id;
+                let mut take = open.dub.board.takes[&clip].clone();
+                take.id = "0".repeat(64);
+                open.aside = vec![take];
+                let live = open.live.as_mut().unwrap();
+                (live.online, live.is_findable) = (vec![me], true);
+            })
+        });
+        show(&mut cx, Dialog::Session);
+        picture(&mut cx, "host");
+        cx.update(|cx| {
+            studio.update(cx, |studio, cx| {
+                let open = studio.open.as_mut().unwrap();
+                let live = open.live.as_mut().unwrap();
+                live.session.is_host = false;
+                live.unsent = 2;
+                live.is_leaving = true;
+                cx.notify();
+            })
+        });
+        picture(&mut cx, "leaving");
+        cx.update(|cx| {
+            studio.update(cx, |studio, cx| {
+                studio.dialog = None;
+                let clip = studio.open.as_ref().unwrap().dub.project.clips[0].id;
+                studio.open.as_mut().unwrap().live = None;
+                studio.select(Some(clip), cx);
+            })
+        });
+        picture(&mut cx, "aside");
     }
 }

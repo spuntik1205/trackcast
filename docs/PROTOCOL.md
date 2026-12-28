@@ -38,8 +38,11 @@ So everyone with the code could also pose as the host. Only give it to friends.
 The protocol name (ALPN) is `trackcast/2`. The guest opens one stream in both
 directions. Every message on it is its length as a 32-bit little-endian number, then
 one byte, `0` for a JSON object whose `type` names the message or `1` for a recording,
-and then the content. The length counts that byte. Unknown messages are ignored. Before
-`hello`, the host takes at most 256 KiB.
+and then the content. The length counts that byte. Unknown messages are ignored.
+
+Until the host has sent the first `state`, it takes at most 256 KiB in a message, so a
+guest sends nothing but `hello` before that. Afterwards a message may have at most
+69,185,536 bytes, and the header of a recording at most 4096.
 
 ## Joining
 
@@ -73,7 +76,10 @@ sends the first `state`. Reasons: `different_pack`, `wrong_code`, `version`, `fu
                   "by": "id", "at": 1767000000}}}}
 ```
 
-`people` has everyone who ever took part, `online` those who are here. A take is the
+`people` has everyone who is here, speaks a character or has recorded something, and
+`online` those who are here. A `picture` is only sent once over a connection, and again
+when it changes: if it is missing, the guest keeps the one it knows. An empty text means
+that there is none. The host may skip states, since the newest one says everything. A take is the
 chosen recording of a line:
 
 - `id` is the SHA-256 of its WAV file.
@@ -106,7 +112,13 @@ A guest asks with `need` for whatever is in the state and not on its disk.
 ## Leaving
 
 - The host ends the session with `{"type": "bye"}`.
+- A guest can leave at any time by closing the connection. Their characters and recordings
+  stay with the host. So that nothing is lost, the app waits until all own recordings were
+  in a `state`. With the same code they can come back for what was recorded since.
 - QUIC notices after about 30 seconds without a sign of life that somebody is gone.
 - A guest who loses the connection tries again every 3 seconds, and then sends what
-  was recorded in the meantime.
+  was done in the meantime. What was in a `state` before and is not any more was removed
+  by somebody, and is not sent again.
+- What a guest recorded before joining only fills lines that have no recording yet, so
+  that joining never replaces the work of others. The app keeps the rest aside.
 - Everyone keeps all recordings, so anybody can go on alone or as the next host.

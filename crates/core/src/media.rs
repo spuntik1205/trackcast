@@ -60,6 +60,9 @@ pub struct MediaInfo {
     pub audio: Vec<String>,
     /// The audio tracks that FFmpeg can copy: it has found sound in them.
     pub audible: Vec<usize>,
+    /// The times may jump in the middle, as in recordings of television. FFmpeg closes such
+    /// gaps, but only alike for picture and sound if one program reads both.
+    pub has_jumps: bool,
 }
 
 /// How much detail `.tcast` videos keep. Videos that can be copied are never reduced.
@@ -288,6 +291,8 @@ pub fn probe_for(path: &Path, progress: &Progress) -> Result<MediaInfo> {
     struct Format {
         duration: Option<String>,
         start_time: Option<String>,
+        #[serde(default)]
+        format_name: String,
     }
     #[derive(Default, Deserialize)]
     #[serde(default)]
@@ -335,6 +340,7 @@ pub fn probe_for(path: &Path, progress: &Progress) -> Result<MediaInfo> {
     let time = |text: Option<String>| text.and_then(|t| t.parse::<f64>().ok());
     let start = time(output.format.start_time).unwrap_or(0.0);
     let mut info = MediaInfo {
+        has_jumps: matches!(output.format.format_name.as_str(), "mpegts" | "mpeg"),
         duration_ms: time(output.format.duration).map_or(0, |d| (d * 1000.0) as u64),
         ..Default::default()
     };
@@ -807,6 +813,24 @@ pub fn encode_dub(
         .args(["-movflags", "+faststart", "-f", "mp4"]);
     transcode(&mut command, target, info.duration_ms, progress, &|f| {
         progress.set(0.3 + f * 0.7)
+    })
+}
+
+/// Only the sound of a dub, as AAC in M4A.
+pub fn encode_sound(
+    sound: &Path,
+    rate: u32,
+    target: &Path,
+    duration_ms: u64,
+    progress: &Progress,
+) -> Result<()> {
+    let mut command = ffmpeg();
+    command
+        .args(["-f", "f32le", "-ar", &rate.to_string(), "-ac", "2", "-i"])
+        .arg(input(sound))
+        .args(["-c:a", "aac", "-b:a", "192k", "-f", "ipod"]);
+    transcode(&mut command, target, duration_ms, progress, &|f| {
+        progress.set(0.5 + f * 0.5)
     })
 }
 

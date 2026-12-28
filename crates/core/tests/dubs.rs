@@ -3,7 +3,7 @@
 use std::{path::Path, process::Command};
 use trackcast_core::{
     Progress, Project,
-    dub::{Dub, Person},
+    dub::{Dub, Lock, Output, Person, put_aside, read_aside, read_take, take_path},
     media::{self, Quality},
     pack,
     sound::Voice,
@@ -34,6 +34,17 @@ fn tone(hz: f32, seconds: f32) -> Voice {
     }
 }
 
+fn decode(sound: &Path) -> Vec<i16> {
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(sound)
+        .args(["-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
+        .output()
+        .unwrap();
+    let bytes = output.stdout.as_chunks::<2>().0.iter();
+    bytes.map(|bytes| i16::from_le_bytes(*bytes)).collect()
+}
+
 /// How much of a tone there is in a part of the sound.
 fn amount(samples: &[i16], hz: f32, from: f32, to: f32) -> f32 {
     let part = &samples[(from * RATE as f32) as usize..(to * RATE as f32) as usize];
@@ -61,7 +72,8 @@ fn a_dub_is_kept_and_becomes_a_video() {
         let open = || Dub::open(&at("film.tcast"), "ab", &at("dub"), &progress).unwrap();
         let mut dub = open();
         assert!(
-            dub.export(&at("x.mp4"), 0., &progress).is_err(),
+            dub.export(Output::Video, &at("x.mp4"), 0., &progress)
+                .is_err(),
             "nothing recorded"
         );
         let me = Person {
@@ -81,7 +93,8 @@ fn a_dub_is_kept_and_becomes_a_video() {
         assert_eq!(dub.board.cast[&who], me.id);
         assert_eq!(std::fs::read_dir(at("dub/takes")).unwrap().count(), 1);
 
-        dub.export(&at("dub.mp4"), 0., &progress).unwrap();
+        dub.export(Output::Video, &at("dub.mp4"), 0., &progress)
+            .unwrap();
         let info = media::probe(&at("dub.mp4")).unwrap();
         assert_eq!((info.video_codec.as_str(), info.audio.len()), ("h264", 1));
         assert!(
@@ -98,7 +111,101 @@ fn a_dub_is_kept_and_becomes_a_video() {
         assert!(original(1.1, 1.9) < 0.005, "the original is still there");
         assert_eq!(original(0.2, 0.9) > 0.05, sound);
         assert_eq!(original(2.2, 3.8) > 0.05, sound);
+        // Only the sound is the same without the picture.
+        dub.export(Output::Sound, &at("dub.m4a"), 0., &progress)
+            .unwrap();
+        assert!(media::probe(&at("dub.m4a")).is_err(), "there is a picture");
+        let alone = decode(&at("dub.m4a"));
+        assert!(alone.len().abs_diff(4 * RATE as usize) < RATE as usize / 5);
+        assert!(amount(&alone, 900., 1.1, 1.9) > 0.05);
+        assert_eq!(amount(&alone, 300., 2.2, 3.8) > 0.05, sound);
+        // A line whose sound is missing is not passed over in silence.
+        let mut dub = dub;
+        std::fs::remove_file(take_path(&dub.dir, &take.id)).unwrap();
+        assert!(
+            dub.export(Output::Video, &at("x.mp4"), 0., &progress)
+                .is_err()
+        );
+        dub.drop_missing().unwrap();
+        assert!(dub.board.takes.is_empty());
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
-        assert_eq!(left.len(), 3, "temporary files are left: {left:?}");
+        assert_eq!(left.len(), 4, "temporary files are left: {left:?}");
     }
+}
+
+/// A pack with a line for each of these times and characters, next to the ids of the lines.
+fn pack_of(path: &Path, film: &Path, lines: &[(&str, u64)]) -> Vec<u32> {
+    let mut project = Project::new("Film".into(), film.into(), 4000);
+    let mut ids = Vec::new();
+    for (name, start) in lines {
+        let who = project.character_named(name);
+        ids.push(project.add_clip(who, *start, start + 500, format!("{name} {start}")));
+    }
+    pack::export(&project, path, Quality::High, &Progress::default()).unwrap();
+    ids
+}
+
+#[test]
+fn recordings_are_not_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let progress = Progress::default();
+    film(&at("film.mkv"), false);
+    let lines = pack_of(
+        &at("old.tcast"),
+        &at("film.mkv"),
+        &[("A", 0), ("B", 1000), ("A", 2000)],
+    );
+    let open = |pack: &str, to: &str| Dub::open(&at(pack), to, &at(to), &progress).unwrap();
+    let mut dub = open("old.tcast", "old");
+    let me = Person {
+        id: "12".repeat(16),
+        name: "Ann".into(),
+        picture: None,
+    };
+    dub.board.meet(me.clone());
+    for (index, line) in lines.iter().enumerate() {
+        let voice = tone(300. + index as f32 * 100., 0.5);
+        dub.record(*line, index as u64 * 1000, &voice, &me.id)
+            .unwrap();
+    }
+
+    // Only one running copy may have it open.
+    let lock = Lock::new(&at("old")).unwrap();
+    assert!(Lock::new(&at("old")).is_err());
+    drop(lock);
+    Lock::new(&at("old")).unwrap();
+
+    // The pack was changed: one line moved, and the others stayed.
+    pack_of(
+        &at("new.tcast"),
+        &at("film.mkv"),
+        &[("A", 0), ("B", 1100), ("A", 2000)],
+    );
+    let mut newer = open("new.tcast", "new");
+    assert_eq!(newer.carry_over(&at("old")).unwrap(), (2, 1));
+    let newer = open("new.tcast", "new");
+    assert_eq!(newer.board.takes.len(), 2);
+    for take in newer.board.takes.values() {
+        read_take(&newer.dir, &take.id).unwrap();
+    }
+
+    // What was put aside survives, and can take turns with the present one.
+    let first = dub.board.takes[&lines[0]].clone();
+    put_aside(&dub.dir, vec![first.clone()]).unwrap();
+    let second = dub.record(lines[0], 0, &tone(900., 0.5), &me.id).unwrap();
+    let mut dub = open("old.tcast", "old");
+    assert_eq!(dub.board.takes[&lines[0]], second);
+    assert_eq!(dub.bring_back(lines[0]).unwrap().id, first.id);
+    assert_eq!(read_aside(&dub.dir), std::slice::from_ref(&second));
+    assert_eq!(dub.bring_back(lines[0]).unwrap().id, second.id);
+
+    // A list that cannot be read does not cost the recordings.
+    let count = || std::fs::read_dir(at("old/takes")).unwrap().count();
+    let before = count();
+    std::fs::write(at("old/board.json"), "{").unwrap();
+    for _ in 0..2 {
+        assert!(open("old.tcast", "old").board.takes.is_empty());
+    }
+    assert_eq!(count(), before);
 }

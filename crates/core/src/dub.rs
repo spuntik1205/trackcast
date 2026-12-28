@@ -8,13 +8,13 @@ use crate::{
     project::{now, write_atomic},
     sound::{Mix, Voice},
 };
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
+    fs::{self, File, TryLockError},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -175,6 +175,46 @@ impl Sounds {
     }
 }
 
+/// What is exported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// The film with the new voices.
+    Video,
+    /// Only what is heard in it.
+    Sound,
+}
+
+impl Output {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Video => "mp4",
+            Self::Sound => "m4a",
+        }
+    }
+}
+
+/// Keeps other running copies of the app out of a dub, for as long as it exists.
+pub struct Lock {
+    _file: Option<File>,
+}
+
+impl Lock {
+    pub fn new(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let file = File::create(dir.join("lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: Some(file) }),
+            Err(TryLockError::WouldBlock) => {
+                bail!(t(
+                    "This pack is already open in another window of Trackcast."
+                ))
+            }
+            // Some network drives cannot do this.
+            Err(TryLockError::Error(_)) => Ok(Self { _file: None }),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Dub {
     pub dir: PathBuf,
@@ -197,10 +237,14 @@ impl Dub {
             }
         };
         fs::create_dir_all(dir.join("takes"))?;
-        let board = fs::read(dir.join("board.json")).ok();
-        let mut board: Board = board
-            .and_then(|json| serde_json::from_slice(&json).ok())
-            .unwrap_or_default();
+        let path = dir.join("board.json");
+        let (mut board, is_damaged) = match fs::read(&path) {
+            Ok(json) => match serde_json::from_slice::<Board>(&json) {
+                Ok(board) => (board, false),
+                Err(_) => (Board::default(), true),
+            },
+            Err(_) => (Board::default(), false),
+        };
         board.fit(&project);
         board
             .takes
@@ -211,16 +255,67 @@ impl Dub {
             project,
             board,
         };
-        dub.tidy();
+        if is_damaged {
+            // Its recordings may still be good, so nothing is deleted.
+            let _ = fs::rename(&path, dir.join("board-damaged.json"));
+        } else if !dir.join("board-damaged.json").exists() {
+            dub.tidy();
+        }
         Ok(dub)
+    }
+
+    /// Takes over what was recorded for an earlier version of the same pack, where the line
+    /// still belongs to the same character at the same time. Returns how many recordings came
+    /// along and how many did not.
+    pub fn carry_over(&mut self, old: &Path) -> Result<(usize, usize)> {
+        let project = Project::load(old)?;
+        let board: Board = serde_json::from_slice(&fs::read(old.join("board.json"))?)?;
+        let name = |project: &Project, id| project.character(id).map(|who| who.name.clone());
+        for (character, person) in &board.cast {
+            if name(&project, *character) == name(&self.project, *character) {
+                self.board.cast.insert(*character, person.clone());
+            }
+        }
+        let (mut came, mut stayed) = (0, 0);
+        for (id, take) in &board.takes {
+            let same = |a: &crate::Clip, b: &crate::Clip| {
+                (a.start_ms, a.end_ms) == (b.start_ms, b.end_ms)
+                    && name(&project, a.character) == name(&self.project, b.character)
+            };
+            let fits = match (project.clip(*id), self.project.clip(*id)) {
+                (Some(before), Some(now)) => same(before, now),
+                _ => false,
+            };
+            let copy = || fs::copy(take_path(old, &take.id), take_path(&self.dir, &take.id));
+            if fits && copy().is_ok() {
+                self.board.takes.insert(*id, take.clone());
+                came += 1;
+            } else {
+                stayed += 1;
+            }
+        }
+        self.board.people = board.people;
+        self.board.fit(&self.project);
+        self.save()?;
+        Ok((came, stayed))
+    }
+
+    /// Forgets recordings whose sound never arrived from a session that is over.
+    pub fn drop_missing(&mut self) -> Result<()> {
+        let dir = &self.dir;
+        let is_here = |_: &u32, take: &mut Take| take_path(dir, &take.id).is_file();
+        self.board.takes.retain(is_here);
+        self.save()
     }
 
     /// Deletes recordings that were replaced.
     fn tidy(&self) {
+        let aside = read_aside(&self.dir);
         let used = |name: &str| {
             self.board
                 .takes
                 .values()
+                .chain(&aside)
                 .any(|take| name == format!("{}.wav", take.id))
         };
         for file in fs::read_dir(self.dir.join("takes"))
@@ -257,6 +352,22 @@ impl Dub {
         Ok(take)
     }
 
+    /// Chooses the recording again that was put aside for a line, and puts the present one
+    /// aside if it is by the same person.
+    pub fn bring_back(&mut self, clip: u32) -> Result<Take> {
+        let mut aside = read_aside(&self.dir);
+        let at = aside.iter().position(|take| take.clip == clip);
+        let mut take = aside.remove(at.context(t("The recording could not be read"))?);
+        read_take(&self.dir, &take.id)?;
+        let present = self.board.takes.get(&clip);
+        take.at = now().max(present.map_or(0, |present| present.at) + 1);
+        aside.extend(present.filter(|present| present.by == take.by).cloned());
+        self.board.takes.insert(clip, take.clone());
+        self.save()?;
+        write_aside(&self.dir, &aside)?;
+        Ok(take)
+    }
+
     /// The film with the voices, at a sample rate. The original goes down to `rest` under
     /// recorded lines. `without` is a line that is about to be recorded again.
     pub fn mix(&self, sounds: &Sounds, rate: u32, rest: f32, without: Option<u32>) -> Mix {
@@ -276,14 +387,29 @@ impl Dub {
         mix
     }
 
-    /// Makes a video with the voices in it.
-    pub fn export(&self, target: &Path, rest: f32, progress: &Progress) -> Result<()> {
+    /// Makes a file with the voices in it.
+    pub fn export(
+        &self,
+        output: Output,
+        target: &Path,
+        rest: f32,
+        progress: &Progress,
+    ) -> Result<()> {
         const RATE: u32 = 48_000;
         ensure!(
             !self.board.takes.is_empty(),
             t("Record at least one line first.")
         );
-        let mix = self.mix(&Sounds::default(), RATE, rest, None);
+        let sounds = Sounds::default();
+        for take in self.board.takes.values() {
+            ensure!(
+                take_path(&self.dir, &take.id).is_file(),
+                t("Some recordings are still on their way. Try again in a moment.")
+            );
+            // Otherwise the line would silently be the original.
+            sounds.get(&self.dir, &take.id, RATE)?;
+        }
+        let mix = self.mix(&sounds, RATE, rest, None);
         let folder = target.parent().context(t("The folder does not exist"))?;
         let sound = folder.join(format!(".trackcast-{}.f32", crate::project::new_id()));
         let result = media::mix_sound(
@@ -294,7 +420,13 @@ impl Dub {
             &sound,
             progress,
         )
-        .and_then(|()| media::encode_dub(&self.project.video, &sound, RATE, target, progress));
+        .and_then(|()| match output {
+            Output::Video => media::encode_dub(&self.project.video, &sound, RATE, target, progress),
+            Output::Sound => {
+                let length = self.project.duration_ms;
+                media::encode_sound(&sound, RATE, target, length, progress)
+            }
+        });
         let _ = fs::remove_file(&sound);
         if result.is_err() {
             let _ = fs::remove_file(target);
@@ -305,6 +437,24 @@ impl Dub {
 
 pub fn save_board(dir: &Path, board: &Board) -> Result<()> {
     write_atomic(&dir.join("board.json"), &serde_json::to_vec_pretty(board)?)
+}
+
+/// Own recordings that gave way to those of others. They can be brought back.
+pub fn read_aside(dir: &Path) -> Vec<Take> {
+    let json = fs::read(dir.join("aside.json")).unwrap_or_default();
+    serde_json::from_slice(&json).unwrap_or_default()
+}
+
+fn write_aside(dir: &Path, takes: &[Take]) -> Result<()> {
+    write_atomic(&dir.join("aside.json"), &serde_json::to_vec_pretty(takes)?)
+}
+
+/// Keeps these recordings, one for each line.
+pub fn put_aside(dir: &Path, takes: Vec<Take>) -> Result<()> {
+    let mut aside = read_aside(dir);
+    aside.retain(|old| takes.iter().all(|take| take.clip != old.clip));
+    aside.extend(takes);
+    write_aside(dir, &aside)
 }
 
 /// `id` has to be one of a sensible take.
