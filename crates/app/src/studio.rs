@@ -1158,7 +1158,9 @@ mod tests {
         })
         .unwrap();
         let wait = |cx: &mut TestAppContext, what: &str, ready: &dyn Fn(&Studio) -> bool| {
-            for _ in 0..500 {
+            // Working out the key of a session is slow in builds for tests.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(60) {
                 cx.executor().advance_clock(Duration::from_millis(50));
                 cx.run_until_parked();
                 if studio.read_with(cx, |studio, _| ready(studio)) {
@@ -1301,7 +1303,7 @@ mod tests {
             })
             .unwrap();
         let studio = content.unwrap();
-        let mut picture = |cx: &mut HeadlessAppContext, name: &str| {
+        let picture = |cx: &mut HeadlessAppContext, name: &str| {
             cx.run_until_parked();
             let _ = cx.update_window(window.into(), |_, window, cx| window.render_frame(cx));
             cx.run_until_parked();
