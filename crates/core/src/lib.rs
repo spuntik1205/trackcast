@@ -7,6 +7,7 @@ pub mod dub;
 pub mod hash;
 pub mod i18n;
 pub mod legacy;
+pub mod matching;
 pub mod media;
 pub mod net;
 pub mod pack;

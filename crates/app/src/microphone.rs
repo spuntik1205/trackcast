@@ -20,13 +20,12 @@ struct Heard {
     samples: Vec<f32>,
     /// When the first sample was heard, as each buffer tells it.
     began: Vec<Instant>,
-    /// The loudest sample lately, from 0 to 1.
-    level: f32,
     failed: bool,
 }
 
 pub struct Microphone {
-    _stream: cpal::Stream,
+    /// Listens until it is dropped.
+    _stream: Option<cpal::Stream>,
     heard: Arc<Mutex<Heard>>,
 }
 
@@ -63,13 +62,24 @@ impl Microphone {
             .play()
             .context(t("The microphone could not be used"))?;
         Ok(Self {
-            _stream: stream,
+            _stream: Some(stream),
             heard,
         })
     }
 
-    pub fn level(&self) -> f32 {
-        self.heard.lock().unwrap().level
+    /// Pretends that all of this was heard already.
+    #[cfg(test)]
+    pub fn pretend(voice: Voice, began: Instant) -> Self {
+        let heard = Heard {
+            rate: voice.rate,
+            samples: voice.samples,
+            began: vec![began],
+            failed: false,
+        };
+        Self {
+            _stream: None,
+            heard: Arc::new(Mutex::new(heard)),
+        }
     }
 
     pub fn failed(&self) -> bool {
@@ -111,16 +121,11 @@ impl Heard {
         if let Some(began) = Instant::now().checked_sub(before) {
             self.began.push(began);
         }
-        let mut peak = 0f32;
         for frame in buffer.chunks_exact(channels) {
             let sum: f32 = frame.iter().map(|s| f32::from_sample(*s)).sum();
             let sample = sum / channels as f32;
-            peak = peak.max(sample.abs());
             self.samples.push(sample);
         }
-        // Falls slowly enough to be seen.
-        let fall = (-(buffer.len() as f64 / channels as f64 / rate) / 0.15).exp() as f32;
-        self.level = peak.max(self.level * fall).min(1.);
     }
 }
 
@@ -186,6 +191,5 @@ mod tests {
         assert!((heard.samples[42] - 0.42).abs() < 1e-6);
         // All buffers came at once here, so the later ones seem to be earlier.
         assert!(heard.began[0] <= start - Duration::from_millis(14));
-        assert!(heard.level > 0.9);
     }
 }

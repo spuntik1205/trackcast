@@ -8,8 +8,8 @@ use crate::{
     store::store,
     theme::{MONO, character_color, mix, scheme},
     ui::{
-        Button, IconButton, Kind, avatar, chip, dialog, empty_state, field, heading, icon, input,
-        name_plate, panel, progress_bar, title,
+        Button, IconButton, Kind, Tooltip, avatar, chip, dialog, empty_state, field, heading, icon,
+        input, name_plate, panel, progress_bar, title,
     },
 };
 use gpui_kit::{prelude::*, *};
@@ -18,6 +18,7 @@ use trackcast_core::{
     Clip,
     dub::Person,
     i18n::{self, t, tf},
+    matching::{self, STEP_MS},
     subtitles::format_time,
 };
 
@@ -411,9 +412,52 @@ impl Studio {
         };
         let times =
             clip.map(|c| format!("{} – {}", format_time(c.start_ms), format_time(c.end_ms)));
-        let level = recording.map_or(0., |r| r.microphone.level());
-        // Loudness is heard roughly logarithmically.
-        let level = ((20. * level.max(1e-4).log10() + 50.) / 50.).clamp(0., 1.);
+        let position = open.player.as_ref().map_or(0, |p| p.read(cx).position());
+        let late = store(cx).settings.recording_delay_ms as u64;
+        let spoken = match (clip, recording) {
+            (Some(clip), Some(recording)) => {
+                let from = Open::shown_range(clip).0;
+                let heard = recording.heard(from, position, late);
+                heard.map(|(voice, start)| matching::peaks(&voice, start, from))
+            }
+            _ => open.take.as_ref().map(|(_, peaks)| peaks.clone()),
+        };
+        let spoken = spoken.unwrap_or_default();
+        let score = clip.and_then(|clip| open.score(clip, &spoken));
+        let strip = clip.map(|clip| {
+            let (from, to) = Open::shown_range(clip);
+            Strip {
+                original: open.original(from, to),
+                voice: spoken,
+                line: (clip.start_ms - from, clip.end_ms - from),
+                length: to - from,
+                position: (from..=to).contains(&position).then(|| position - from),
+                color: who.map_or(s.text, |who| character_color(&who.color, cx)),
+            }
+        });
+        // Always one decimal, so that nothing jumps while it runs.
+        let seconds = |ms: u64| {
+            let text = format!("{:.1}", ms.div_ceil(100) as f64 / 10.);
+            match i18n::language() {
+                i18n::Language::Czech => text.replace('.', ","),
+                i18n::Language::English => text,
+            }
+        };
+        let countdown = recording.map(|recording| {
+            let (start, end) = (recording.clip.start_ms, recording.clip.end_ms);
+            let waits = recording
+                .plays_at
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            let position = position.max(recording.from_ms);
+            if position < start {
+                tf("Starts in {} s", &[&seconds(start - position + waits)])
+            } else if position < end {
+                tf("{} s left", &[&seconds(end - position)])
+            } else {
+                t("The line is over").to_string()
+            }
+        });
         let text = clip.map(|clip| clip.text.clone()).unwrap_or_default();
         let may_remove = clip.is_some_and(|clip| self.may_remove(clip.id));
         let busy = recording.is_some();
@@ -437,7 +481,12 @@ impl Studio {
                                 .truncate()
                                 .text_size(px(12.5))
                                 .text_color(s.text_muted)
-                                .child(state),
+                                .when(busy, |this| {
+                                    this.text_size(px(15.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(s.text)
+                                })
+                                .child(countdown.unwrap_or(state)),
                         )
                         .children(times.map(|times| {
                             div()
@@ -457,6 +506,7 @@ impl Studio {
                         .font_weight(FontWeight::MEDIUM)
                         .child(text),
                 )
+                .children(strip.map(Strip::draw))
                 .child(
                     div()
                         .flex()
@@ -483,12 +533,19 @@ impl Studio {
                             .disabled(busy || open.player.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
                         )
-                        .child(div().flex_1().px(px(8.)).when(busy, |this| {
-                            this.child(
-                                div().h(px(6.)).w_full().rounded_full().bg(s.control).child(
-                                    div().h_full().rounded_full().bg(s.text).w(relative(level)),
-                                ),
-                            )
+                        .child(div().flex_1())
+                        .children(score.map(|score| {
+                            div()
+                                .id("match")
+                                .px(px(4.))
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(tf("{} match", &[&i18n::percent(score as f64)]))
+                                .tooltip(|_, cx| {
+                                    let text =
+                                        t("How well the timing and loudness follow the original");
+                                    cx.new(|_| Tooltip(text.into())).into()
+                                })
                         }))
                         .child(
                             IconButton::new("remove-take", "delete", t("Delete recording"))
@@ -1041,6 +1098,72 @@ impl Studio {
                     .children(people),
             )
             .child(self.pack_code(open, cx))
+    }
+}
+
+/// The original above and the voice below, so that they can be compared while speaking.
+/// All times count from the left edge.
+struct Strip {
+    original: Vec<f32>,
+    voice: Vec<f32>,
+    line: (u64, u64),
+    length: u64,
+    position: Option<u64>,
+    color: Hsla,
+}
+
+impl Strip {
+    fn draw(self) -> impl IntoElement {
+        const HEIGHT: f32 = 64.;
+        let paint = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+            let s = scheme(cx);
+            let width = f32::from(bounds.size.width);
+            let x = |ms: u64| px(width * ms as f32 / self.length.max(1) as f32);
+            let block = |left: Pixels, right: Pixels, top: f32, height: f32| {
+                let corner = bounds.origin + point(left, px(top));
+                Bounds::new(corner, size(right - left, px(height)))
+            };
+            let (start, end) = (x(self.line.0), x(self.line.1));
+            window.paint_quad(fill(block(start, end, 0., HEIGHT), s.control).corner_radii(px(8.)));
+            let half = HEIGHT / 2.;
+            // The voice is measured by its own loudest moment, but noise stays small.
+            let draw = |peaks: &[f32], least: f32, up: bool, inside: Hsla, window: &mut Window| {
+                let loudest = peaks.iter().copied().fold(least, f32::max);
+                for (step, peak) in peaks.iter().enumerate() {
+                    let at = step as u64 * STEP_MS;
+                    if at >= self.length {
+                        break;
+                    }
+                    let is_line = (self.line.0..self.line.1).contains(&at);
+                    let color = inside.opacity(if is_line { 1. } else { 0.35 });
+                    let height = (peak / loudest * (half - 5.)).max(1.);
+                    let top = if up { half - 1. - height } else { half + 1. };
+                    let (left, right) = (x(at), x(at + STEP_MS));
+                    let gap = ((right - left) * 0.25).min(px(1.));
+                    window.paint_quad(fill(block(left, right - gap, top, height), color));
+                }
+            };
+            draw(&self.original, 0.05, true, s.text_muted, window);
+            draw(&self.voice, 0.05, false, self.color, window);
+            // Where to begin and where to stop.
+            for edge in [start, end] {
+                window.paint_quad(fill(
+                    block(edge - px(1.), edge + px(1.), 0., HEIGHT),
+                    s.text,
+                ));
+            }
+            if let Some(position) = self.position {
+                let at = x(position);
+                let line = block(at - px(1.), at + px(1.), 0., HEIGHT);
+                window.paint_quad(fill(line, rgb(RED)));
+            }
+        };
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| paint(bounds, window, cx),
+        )
+        .w_full()
+        .h(px(HEIGHT))
     }
 }
 

@@ -19,18 +19,20 @@ use gpui_kit::{
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 use trackcast_core::{
     Clip, Progress,
-    dub::{Board, Dub, Person, Sounds},
+    dub::{Board, Dub, Person, Sounds, read_take},
     hash,
     i18n::{Language, describe, t, tf},
+    matching::{self, STEP_MS},
     media,
     net::Network,
     pack,
-    project::now,
+    project::{now, write_atomic},
     session::{Code, Event, Session, Topic},
     sound::{MAX_TAKE_SECONDS, Voice},
 };
@@ -40,6 +42,8 @@ const LEAD: u64 = 3000;
 /// How much is kept around a line, for those who start early or speak slowly.
 const BEFORE: u64 = 300;
 const AFTER: u64 = 700;
+/// How much of the film is shown before a line.
+const AROUND: u64 = 1000;
 /// What recordings are stored at. Nearly all devices use it.
 const RATE: u32 = 48_000;
 
@@ -54,6 +58,10 @@ struct Open {
     sounds: Arc<Sounds>,
     live: Option<Live>,
     recording: Option<Recording>,
+    /// The loudness of the original, once it is known.
+    peaks: Rc<Vec<u8>>,
+    /// The loudness of the selected line's recording, next to which one that is.
+    take: Option<(String, Vec<f32>)>,
     /// Pictures of other people, next to the text they were made from.
     faces: HashMap<String, (String, Option<Arc<RenderImage>>)>,
 }
@@ -220,10 +228,46 @@ impl Studio {
             live: None,
             recording: None,
             faces: Default::default(),
+            peaks: Default::default(),
+            take: None,
         });
+        self.load_peaks(cx);
         self.refocus = true;
         self.board_changed(cx);
         self.select(selected, cx);
+    }
+
+    /// Finds out how loud the original is, which takes a while for a long film.
+    fn load_peaks(&self, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some(player) = &open.player else {
+            return;
+        };
+        if player.read(cx).info.audio.is_empty() {
+            return;
+        }
+        let (video, track) = (open.dub.project.video.clone(), player.read(cx).track);
+        let (sha256, cache) = (open.dub.sha256.clone(), open.dub.dir.join("waveform.bin"));
+        let work = cx.background_spawn(async move {
+            std::fs::read(&cache).or_else(|_| {
+                let peaks = media::waveform(&video, track)?;
+                let _ = write_atomic(&cache, &peaks);
+                Ok::<_, anyhow::Error>(peaks)
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let peaks = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let open = this.open.as_mut();
+                if let (Some(open), Ok(peaks)) = (open.filter(|o| o.dub.sha256 == sha256), peaks) {
+                    open.peaks = Rc::new(peaks);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Closes the pack, and leaves its session.
@@ -303,6 +347,7 @@ impl Studio {
             return;
         };
         open.selected = clip;
+        open.learn_take();
         let clips = &open.dub.project.clips;
         if let Some(clip) = clip.and_then(|id| open.dub.project.clip(id)) {
             let at = clip.start_ms;
@@ -461,6 +506,10 @@ impl Studio {
 
     /// Called for every frame that is drawn.
     fn advance_recording(&mut self, cx: &mut Context<Self>) {
+        // There, time stands still for the pictures.
+        if cfg!(test) {
+            return;
+        }
         let player = self.player().cloned();
         let Some(recording) = self.open.as_mut().and_then(|open| open.recording.as_mut()) else {
             return;
@@ -509,7 +558,7 @@ impl Studio {
                 ),
             }
         }
-        self.set_voices(None, cx);
+        self.board_changed(cx);
         let at = recording.clip.start_ms;
         self.with_player(cx, |player, cx| player.seek(at, cx));
         cx.notify();
@@ -707,6 +756,7 @@ impl Studio {
     fn board_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open {
             open.learn_faces();
+            open.learn_take();
             let without = open.recording.as_ref().map(|r| r.clip.id);
             self.set_voices(without, cx);
         }
@@ -853,6 +903,45 @@ impl Open {
         }
     }
 
+    /// The selected line and what is around it.
+    fn shown_range(clip: &Clip) -> (u64, u64) {
+        let from = clip.start_ms.saturating_sub(AROUND);
+        // On the same steps as the loudness of the original.
+        (from - from % STEP_MS, clip.end_ms + AFTER)
+    }
+
+    fn learn_take(&mut self) {
+        let clip = self.selected.and_then(|id| self.dub.project.clip(id));
+        let take = clip.and_then(|clip| Some((clip, self.dub.board.takes.get(&clip.id)?)));
+        let Some((clip, take)) = take else {
+            self.take = None;
+            return;
+        };
+        if self.take.as_ref().is_none_or(|(id, _)| *id != take.id) {
+            // One that has not arrived yet is looked for again when it does.
+            let voice = read_take(&self.dub.dir, &take.id).ok();
+            let peaks = voice
+                .map(|voice| matching::peaks(&voice, take.start_ms, Self::shown_range(clip).0));
+            self.take = peaks.map(|peaks| (take.id.clone(), peaks));
+        }
+    }
+
+    /// The loudness of the original, from 0 to 1, in the steps between two moments.
+    fn original(&self, from_ms: u64, to_ms: u64) -> Vec<f32> {
+        let steps = (from_ms / STEP_MS) as usize..to_ms.div_ceil(STEP_MS) as usize;
+        let peak = |step| self.peaks.get(step).map_or(0., |peak| *peak as f32 / 255.);
+        steps.map(peak).collect()
+    }
+
+    /// How well a voice follows the line. Its loudness begins where the shown range does.
+    fn score(&self, clip: &Clip, voice: &[f32]) -> Option<f32> {
+        let (from, _) = Self::shown_range(clip);
+        let before = ((clip.start_ms - from) / STEP_MS) as usize;
+        let start = from + before as u64 * STEP_MS;
+        let original = self.original(start, clip.end_ms);
+        matching::score(&original, voice.get(before..)?)
+    }
+
     fn learn_faces(&mut self) {
         let Board { people, .. } = &self.dub.board;
         for person in people {
@@ -885,25 +974,34 @@ fn read_face(png: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![frame])))
 }
 
+impl Recording {
+    /// What was heard while the film was between two moments, and where that begins.
+    fn heard(&self, from_ms: u64, to_ms: u64, late: u64) -> Option<(Voice, u64)> {
+        let mut began = self.began.clone();
+        began.sort();
+        let began = *began.get(began.len() / 2)?;
+        let from_ms = from_ms.max(self.from_ms);
+        let at = |ms: u64| began + Duration::from_millis(ms.saturating_sub(self.from_ms) + late);
+        let (voice, starts) = self.microphone.between(at(from_ms), at(to_ms))?;
+        // A microphone that needed a moment begins later than wanted.
+        let missed = starts.saturating_duration_since(at(from_ms)).as_millis() as u64;
+        Some((voice, from_ms + missed))
+    }
+}
+
 /// The part of the recording that belongs to the line, and where it starts in the film.
 fn cut(recording: &Recording, position: u64, late: u64) -> Option<(Voice, u64)> {
-    let mut began = recording.began.clone();
-    began.sort();
-    let began = *began.get(began.len() / 2)?;
-    let at = |ms: u64| began + Duration::from_millis(ms.saturating_sub(recording.from_ms) + late);
     let start = recording.clip.start_ms.saturating_sub(BEFORE);
     let end = (recording.clip.end_ms + AFTER).min(position);
-    let (voice, starts) = recording.microphone.between(at(start), at(end))?;
+    let (voice, starts) = recording.heard(start, end, late)?;
     if voice.samples.iter().all(|s| s.abs() < 1e-5) {
         return None;
     }
-    // A microphone that needed a moment begins later than wanted.
-    let missed = starts.saturating_duration_since(at(start)).as_millis() as u64;
     let voice = Voice {
         samples: voice.resampled(RATE),
         rate: RATE,
     };
-    Some((voice, start + missed))
+    Some((voice, starts))
 }
 
 fn read_pack(path: PathBuf, covers: PathBuf, progress: &Progress) -> Result<Dubbing> {
@@ -1127,5 +1225,134 @@ mod tests {
             assert_eq!(open.dub.board.takes.len(), 2, "recordings stay afterwards");
         });
         assert!(crate::studio::recordings_in(&theirs.dir) >= 1);
+    }
+
+    /// Draws the studio into files, to be looked at:
+    /// `TRACKCAST_PICTURES=folder TRACKCAST_FILM=film.mp4 cargo test pictures -- --ignored`
+    #[test]
+    #[ignore = "needs a film and a graphics driver"]
+    fn pictures_of_the_studio() {
+        use gpui_kit::HeadlessAppContext;
+        let folder = PathBuf::from(std::env::var_os("TRACKCAST_PICTURES").unwrap());
+        let film = PathBuf::from(std::env::var_os("TRACKCAST_FILM").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        let info = media::probe(&film).unwrap();
+        let mut project = Project::new("Sintel".into(), film.clone(), info.duration_ms);
+        let who = ["Shaman", "Sintel"].map(|name| project.add_character(name));
+        for (who, start, end, text) in [
+            (
+                who[0],
+                12_000,
+                15_200,
+                "What brings you to the land of the gatekeepers?",
+            ),
+            (who[1], 18_200, 20_600, "I'm searching for someone."),
+            (
+                who[0],
+                28_000,
+                29_700,
+                "Someone very dear? A kindred spirit?",
+            ),
+            (who[1], 30_000, 31_800, "A dragon."),
+            (
+                who[0],
+                34_800,
+                38_200,
+                "A dangerous quest for a lone hunter.",
+            ),
+        ] {
+            project.add_clip(who, start, end, text.into());
+        }
+        let pack = dir.path().join("film.tcast");
+        pack::export(&project, &pack, Quality::High, &progress).unwrap();
+        let sound = media::decode_speech(&film, 0, &progress).unwrap();
+        // Speaks like the original, a little later and more quietly.
+        let speak = |from_ms: u64, to_ms: u64| {
+            let at = |ms: u64| (ms * 48) as usize;
+            let part = sound[at(from_ms - 60)..at(to_ms - 60)].iter();
+            Voice {
+                rate: RATE,
+                samples: part.map(|s| *s as f32 / 80_000.).collect(),
+            }
+        };
+
+        let text = gpui_kit::platform::current_platform(true).text_system();
+        let mut cx = HeadlessAppContext::with_platform(text, Arc::new(crate::Assets), || {
+            gpui_kit::platform::current_headless_renderer()
+        });
+        cx.allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::load_fonts(cx);
+            let mut store = Store::at(dir.path().join("data")).unwrap();
+            store.profile.name = "Ann".into();
+            store.settings.animations = false;
+            cx.set_global(store);
+            cx.set_global(Snackbar::default());
+            theme::apply(WindowAppearance::Dark, cx);
+        });
+        let mut content = None;
+        let window = cx
+            .open_window(size(px(1100.), px(760.)), |window, cx| {
+                let studio = cx.new(|cx| Studio::new(window, cx));
+                content = Some(studio.clone());
+                cx.new(|cx| Root::new(studio, window, cx))
+            })
+            .unwrap();
+        let studio = content.unwrap();
+        let mut picture = |cx: &mut HeadlessAppContext, name: &str| {
+            cx.run_until_parked();
+            let _ = cx.update_window(window.into(), |_, window, cx| window.render_frame(cx));
+            cx.run_until_parked();
+            let picture = cx.capture_screenshot(window.into()).unwrap();
+            picture.save(folder.join(format!("{name}.png"))).unwrap();
+        };
+        picture(&mut cx, "landing");
+        cx.update(|cx| studio.update(cx, |studio, cx| studio.open(pack.clone(), cx)));
+        picture(&mut cx, "opened");
+        // Two lines are done, and the fourth is being recorded.
+        cx.update(|cx| {
+            studio.update(cx, |studio, cx| {
+                let open = studio.open.as_ref().unwrap();
+                let clips = open.dub.project.clips.clone();
+                studio.toggle_role(who[1], cx);
+                for clip in &clips[..2] {
+                    let from = clip.start_ms - BEFORE;
+                    studio.keep(clip.id, from, speak(from, clip.end_ms + AFTER), cx);
+                }
+                studio.board_changed(cx);
+                studio.select(Some(clips[0].id), cx);
+            })
+        });
+        picture(&mut cx, "recorded");
+        for (name, position) in [
+            ("starting", 29_300),
+            ("recording", 31_000),
+            ("over", 32_300),
+        ] {
+            cx.update(|cx| {
+                studio.update(cx, |studio, cx| {
+                    let open = studio.open.as_mut().unwrap();
+                    open.recording = None;
+                    let clip = open.dub.project.clips[3].clone();
+                    studio.select(Some(clip.id), cx);
+                    studio.with_player(cx, |player, cx| player.seek(position, cx));
+                    let (now, from_ms) = (Instant::now(), clip.start_ms - LEAD);
+                    let voice = speak(from_ms, position);
+                    let began = now - Duration::from_millis(position - from_ms);
+                    studio.open.as_mut().unwrap().recording = Some(Recording {
+                        clip,
+                        microphone: Microphone::pretend(voice, began),
+                        // Never starts to play by itself here.
+                        plays_at: now,
+                        from_ms,
+                        is_playing: true,
+                        began: vec![began],
+                    });
+                })
+            });
+            picture(&mut cx, name);
+        }
     }
 }

@@ -402,6 +402,13 @@ const CS: &[(&str, &str)] = &[
     ("No session was found with this code. Check the code, and that the session is still open and both of you are online.",
      "S tímhle kódem se žádné dabování nenašlo. Zkontroluj kód, jestli je dabování pořád otevřené a jestli jste oba online."),
 
+    ("Starts in {} s", "Začíná za {} s"),
+    ("{} s left", "Zbývá {} s"),
+    ("The line is over", "Replika skončila"),
+    ("{} match", "Shoda {}"),
+    ("How well the timing and loudness follow the original",
+     "Jak dobře načasování a hlasitost sedí na originál"),
+
     // Editor
     ("Start a dub", "Začni nový dabing"),
     ("Choose a video to start from scratch, or open a pack to keep editing it. You can also drop a file here.",

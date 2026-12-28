@@ -64,6 +64,17 @@ fn set_menu(cx: &mut App) {
     cx.set_menus([Menu::new("Trackcast").items([quit])]);
 }
 
+fn load_fonts(cx: &App) {
+    let fonts = Embedded::iter()
+        .filter(|path| path.starts_with("fonts/"))
+        .filter_map(|path| Embedded::get(&path))
+        .map(|file| file.data)
+        .collect();
+    if let Err(error) = cx.text_system().add_fonts(fonts) {
+        eprintln!("The fonts could not be loaded: {error:#}");
+    }
+}
+
 fn main() {
     // Otherwise the app would keep running without a window.
     #[cfg(target_os = "linux")]
@@ -87,14 +98,7 @@ fn main() {
 
     application().with_assets(Assets).run(move |cx| {
         init(cx);
-        let fonts = Embedded::iter()
-            .filter(|path| path.starts_with("fonts/"))
-            .filter_map(|path| Embedded::get(&path))
-            .map(|file| file.data)
-            .collect();
-        if let Err(error) = cx.text_system().add_fonts(fonts) {
-            eprintln!("The fonts could not be loaded: {error:#}");
-        }
+        load_fonts(cx);
         store.settings.apply_language();
         if cfg!(target_os = "macos") {
             set_menu(cx);
