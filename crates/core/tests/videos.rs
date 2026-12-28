@@ -285,16 +285,20 @@ fn size_is_what_the_viewer_sees() {
             "-f", "lavfi", "-t", "1", "-i", PICTURE, "-c:v", "libx264", "-pix_fmt", "yuv420p",
         ],
     );
-    let turned = make(
-        &dir.path().join("turned.mp4"),
-        &[
-            "-display_rotation",
-            "90",
-            "-i",
-            flat.to_str().unwrap(),
-            "-c",
-            "copy",
-        ],
+    let turned = dir.path().join("turned.mp4");
+    let turn = |before: &[&str], after: &[&str]| {
+        let mut command = Command::new("ffmpeg");
+        command.args(["-v", "error", "-y"]).args(before);
+        command
+            .arg("-i")
+            .arg(&flat)
+            .args(["-c", "copy"])
+            .args(after);
+        command.arg(&turned).status().unwrap().success()
+    };
+    // FFmpeg before version 6 only knows the second way, and newer ones only the first.
+    assert!(
+        turn(&["-display_rotation", "90"], &[]) || turn(&[], &["-metadata:s:v:0", "rotate=90"])
     );
     let wide = make(
         &dir.path().join("wide.mkv"),
