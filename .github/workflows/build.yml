@@ -89,6 +89,16 @@ jobs:
           path: target/x86_64-pc-windows-msvc/release/trackcast.exe
           if-no-files-found: error
 
+  # Sessions depend a lot on the system. The last test really meets over the internet.
+  windows-sessions:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p trackcast-core --lib session
+      - run: cargo test --locked -p trackcast-core --lib friends_find -- --ignored --nocapture
+
   windows-setup:
     needs: [version, windows-exe]
     runs-on: ubuntu-latest

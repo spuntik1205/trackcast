@@ -964,6 +964,7 @@ impl Studio {
                     aside += count;
                 }
                 Event::Findable(findable) => live.is_findable = findable,
+                Event::Unsaved(reason) => notify(tf("Could not save: {}", &[&reason]), cx),
                 Event::Lost => {
                     live.is_lost = true;
                     notify(t("The connection was lost. Trying again…"), cx);

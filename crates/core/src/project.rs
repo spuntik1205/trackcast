@@ -215,11 +215,25 @@ pub(crate) fn shorten(text: &mut String, max_chars: usize) {
     }
 }
 
+/// Windows refuses this for a moment while a virus scanner looks at one of the files.
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(_) if cfg!(windows) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Writes next to the target and renames, so a crash never leaves half a file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     // A name of its own, because two threads may be writing the same file.
     let temporary = path.with_extension(format!("{}.tmp", new_id()));
-    let written = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
+    let written = fs::write(&temporary, bytes).and_then(|()| replace(&temporary, path));
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
     }

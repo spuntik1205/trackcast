@@ -34,6 +34,10 @@ const MAX_GUESTS: usize = 32;
 const MAX_MESSAGE: usize = (MAX_TAKE_SECONDS as usize * 192_000 * 2) + (1 << 16);
 /// Before somebody has shown that they know the code.
 const MAX_GREETING: usize = 1 << 18;
+/// How long the host may take to answer somebody who has found them.
+const ANSWER: Duration = Duration::from_secs(30);
+/// How long all of joining may take, whatever it is that hangs.
+const JOINING: Duration = Duration::from_secs(60);
 
 /// Why the host did not let somebody in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +223,8 @@ pub enum Event {
     Aside(usize),
     /// Whether friends can find this session, for the host.
     Findable(bool),
+    /// Something could not be saved on this computer. The session goes on.
+    Unsaved(String),
     /// The connection is gone, and being made again.
     Lost,
     /// It is over, with a reason unless it was meant to end.
@@ -343,10 +349,20 @@ impl Session {
         let (sender, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let (stopped, asked) = (stop.clone(), code.clone());
+        let (late, told) = (sender.clone(), stop.clone());
+        let (joined, joining) = channel();
+        thread::spawn(move || {
+            // Says so even if the system does not come back from something.
+            if joining.recv_timeout(JOINING) == Err(RecvTimeoutError::Timeout) {
+                told.store(true, Ordering::Relaxed);
+                let reason = t("Joining took too long. Restart Trackcast and try again.");
+                let _ = late.send(Event::Ended(Some(reason.to_string())));
+            }
+        });
         thread::spawn(move || {
             let mut guest = Guest::new(topic, sender);
-            let reason = guest.run(&asked.keys(), network, &inputs, &stopped);
-            let _ = guest.events.send(Event::Ended(reason));
+            guest.joined = Some(joined);
+            guest.run(&asked.keys(), network, &inputs, &stopped);
         });
         Self {
             is_host: false,
@@ -753,6 +769,9 @@ struct Guest {
     /// How many recordings the app has told of.
     heard: u64,
     was_in: bool,
+    /// Told, or dropped, once joining is over.
+    joined: Option<Sender<()>>,
+    told_unsaved: bool,
 }
 
 enum Later {
@@ -792,23 +811,35 @@ impl Guest {
             confirmed: HashSet::new(),
             asked: HashSet::new(),
             was_in: false,
+            joined: None,
+            told_unsaved: false,
         }
     }
 
-    fn run(
-        &mut self,
-        keys: &Keys,
-        network: Network,
-        inputs: &Receiver<Input>,
-        stop: &AtomicBool,
-    ) -> Option<String> {
+    fn run(&mut self, keys: &Keys, network: Network, inputs: &Receiver<Input>, stop: &AtomicBool) {
         let endpoint = match net::open(network, None) {
             Ok(endpoint) => endpoint,
-            Err(error) => return Some(crate::i18n::describe(&error)),
+            Err(error) => return self.end(Some(crate::i18n::describe(&error))),
         };
         let reason = self.keep_in(&endpoint, keys, inputs, stop);
+        // Closing can take a while, and nobody has to wait for it.
+        self.end(reason);
         net::wait(endpoint.close());
-        reason
+    }
+
+    fn end(&mut self, reason: Option<String>) {
+        self.joined = None;
+        let _ = self.events.send(Event::Ended(reason));
+    }
+
+    /// The session goes on in memory, but the user has to know.
+    fn check_saved(&mut self, saved: Result<()>) {
+        if let Err(error) = saved
+            && !std::mem::replace(&mut self.told_unsaved, true)
+        {
+            let reason = crate::i18n::describe(&error);
+            let _ = self.events.send(Event::Unsaved(reason));
+        }
     }
 
     /// Joins, and joins again whenever the connection is lost.
@@ -915,7 +946,14 @@ impl Guest {
         self.asked.clear();
         self.outbox.clear();
         let mut is_in = false;
+        let asked = Instant::now();
         loop {
+            if !self.was_in && asked.elapsed() > ANSWER {
+                return Err(End::Over(Some(
+                    t("The host was found but does not answer. Ask them to start a new session.")
+                        .to_string(),
+                )));
+            }
             match inputs.try_recv() {
                 Ok(Input::Mine(Command::Leave)) | Err(TryRecvError::Disconnected) => {
                     // The last recordings still go out, if the connection is fast enough.
@@ -975,6 +1013,7 @@ impl Guest {
                     board.fit(&self.topic.project);
                     if !is_in {
                         (is_in, self.was_in) = (true, true);
+                        self.joined = None;
                         for later in std::mem::take(&mut self.later) {
                             let text = match later {
                                 Later::Claim(character) => Text::Claim { character },
@@ -1007,7 +1046,8 @@ impl Guest {
                         self.asked.extend(takes.iter().cloned());
                         line.send(Packet::Text(Text::Need { takes }).to_bytes()?)?;
                     }
-                    save_board(&self.topic.dir, &board)?;
+                    // This is no fault of the connection, so joining again would not help.
+                    self.check_saved(save_board(&self.topic.dir, &board));
                     self.tell_unsent();
                     let _ = self.events.send(Event::State { board, online });
                 }
@@ -1019,11 +1059,12 @@ impl Guest {
                     }
                 }
                 // Only what was asked for.
-                Some(Packet::Sound(take, wav))
-                    if self.asked.contains(&take.id)
-                        && receive_take(&self.topic.dir, &take.id, &wav).is_ok() =>
-                {
-                    let _ = self.events.send(Event::Sound);
+                Some(Packet::Sound(take, wav)) if self.asked.contains(&take.id) => {
+                    let received = receive_take(&self.topic.dir, &take.id, &wav);
+                    if received.is_ok() {
+                        let _ = self.events.send(Event::Sound);
+                    }
+                    self.check_saved(received);
                 }
                 _ => {}
             }
@@ -1319,6 +1360,58 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_gets_in_even_if_nothing_can_be_saved() {
+        let mut ann = User::new("Ann");
+        ann.say(0, 0.5, 1);
+        let (_hosting, code) = host(&ann);
+        let mut topic = User::new("Ben").topic();
+        // A folder that does not exist fails on every system.
+        topic.dir = topic.dir.join("gone");
+        let ben_in = join(topic, &code);
+        let mut unsaved = 0;
+        loop {
+            match ben_in.events.recv_timeout(Duration::from_secs(20)).unwrap() {
+                Event::Unsaved(_) => unsaved += 1,
+                Event::State { board, .. } => {
+                    assert_eq!(board.takes.len(), 1);
+                    break;
+                }
+                Event::Unsent { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(unsaved, 1);
+        while let Ok(event) = ben_in.events.recv_timeout(Duration::from_secs(4)) {
+            assert!(matches!(event, Event::Unsent { .. }), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn a_host_who_says_nothing_is_given_up() {
+        let code = Code::new().unwrap();
+        let silent = net::open(Network::Inside, Some(code.keys().host)).unwrap();
+        let (stop, stopped) = channel::<()>();
+        let host = thread::spawn(move || {
+            let incoming = net::wait(silent.accept()).unwrap();
+            let line = net::wait(Line::accept(incoming, MAX_GREETING));
+            let _ = stopped.recv();
+            drop(line);
+        });
+        let ben_in = join(User::new("Ben").topic(), &code);
+        let started = Instant::now();
+        let reason = loop {
+            let event = ben_in.events.recv_timeout(JOINING).unwrap();
+            if let Event::Ended(reason) = event {
+                break reason.unwrap();
+            }
+        };
+        assert!(reason.contains("does not answer"), "{reason}");
+        assert!(started.elapsed() < ANSWER + Duration::from_secs(15));
+        drop(stop);
+        host.join().unwrap();
+    }
+
+    #[test]
     fn only_one_person_dubs_a_character() {
         let (mut ann, mut ben) = (User::new("Ann"), User::new("Ben"));
         let mut eve = User::new("Eve");
@@ -1590,8 +1683,12 @@ mod tests {
         let mut keys = code.keys();
         keys.secret = "guess".into();
         let (_commands, inputs) = channel();
-        let mut stranger = Guest::new(User::new("Eve").topic(), channel().0);
-        let reason = stranger.run(&keys, Network::Inside, &inputs, &AtomicBool::new(false));
+        let (sender, told) = channel();
+        let mut stranger = Guest::new(User::new("Eve").topic(), sender);
+        stranger.run(&keys, Network::Inside, &inputs, &AtomicBool::new(false));
+        let Ok(Event::Ended(reason)) = told.recv() else {
+            panic!("not told why");
+        };
         assert_eq!(reason.as_deref(), Some(Reason::WrongCode.text()));
         // An id is worth nothing without its key.
         let id = ann.me.id.clone();
