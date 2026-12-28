@@ -97,8 +97,15 @@ chosen recording of a line:
 | `{"type": "need", "takes": ["id"]}` | Ask for the sound of recordings |
 | kind `1` | An own recording |
 
-The host ignores what is not allowed. Lines of a character that nobody has taken can
-be recorded by everyone. The host's own user may release and delete anything.
+The host ignores what is not allowed. The host's own user may release and delete anything.
+
+Only one person dubs a character at a time. If two claim it at once, the first one gets
+it, which the next `state` tells both. An app only lets its user record a line after a
+`state` in which the character is theirs. A recording for a character that somebody else
+has is refused. While nobody has it, the host only takes a recording for a line without
+one, or with an older one by the same person. So an app only gives a character back when
+all own recordings were in a `state`. The exception for free characters is for what was
+recorded before the session; nobody can replace the work of others that way.
 
 ## Recordings
 

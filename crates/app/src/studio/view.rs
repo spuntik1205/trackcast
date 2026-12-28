@@ -405,9 +405,19 @@ impl Studio {
         let take = clip.and_then(|clip| board.takes.get(&clip.id));
         let taken = clip.and_then(|clip| self.taken_by(clip));
         let state = match (taken, take.and_then(|take| board.person(&take.by))) {
+            _ if self.is_connecting() => t("Connecting…").to_string(),
             (Some(person), None) => tf("{} speaks this character.", &[&person.name]),
+            // Otherwise it would not be clear why it cannot be recorded.
+            (Some(person), Some(by)) if person.id != by.id => format!(
+                "{} · {}",
+                tf("Recorded by {}", &[&by.name]),
+                tf("{} speaks this character.", &[&person.name])
+            ),
             (_, Some(person)) => tf("Recorded by {}", &[&person.name]),
             (None, None) if take.is_some() => t("Recorded").to_string(),
+            _ if clip.is_some_and(|clip| self.is_free(clip)) => {
+                t("Take this character to record its lines.").to_string()
+            }
             _ => t("Not recorded yet").to_string(),
         };
         let times =
@@ -460,6 +470,7 @@ impl Studio {
         });
         let text = clip.map(|clip| clip.text.clone()).unwrap_or_default();
         let is_aside = clip.is_some_and(|clip| self.is_aside(clip.id));
+        let may_record = clip.is_some_and(|clip| self.may_record(clip));
         let may_remove = clip.is_some_and(|clip| self.may_remove(clip.id));
         let busy = recording.is_some();
         Some(
@@ -513,7 +524,7 @@ impl Studio {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(self.record_button(taken.is_some(), window, cx))
+                        .child(self.record_button(window, cx))
                         .child(
                             Button::new("play-line", t("Play line"), Kind::Glass)
                                 .icon("play_arrow")
@@ -555,7 +566,7 @@ impl Studio {
                                     "schedule",
                                     t("Use the other recording"),
                                 )
-                                .disabled(busy || taken.is_some())
+                                .disabled(busy || !may_record)
                                 .on_click(cx.listener(|this, _, _, cx| this.bring_back(cx))),
                             )
                         })
@@ -587,18 +598,23 @@ impl Studio {
 
     fn record_button(
         &self,
-        taken: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let s = scheme(cx);
         let busy = self.is_recording();
-        let disabled = !busy && (taken || self.player().is_none() || self.clip().is_none());
+        let is_free = !busy && self.clip().is_some_and(|clip| self.is_free(clip));
+        let may_record = self.clip().is_some_and(|clip| self.may_record(clip));
+        let disabled = !busy && !is_free && (!may_record || self.player().is_none());
         let id = ElementId::from("record");
         let (amount, on_hover) = hover(&id, window, cx);
         let on = animate("record-on", if busy { 1. } else { 0. }, window, cx);
         let red = Hsla::from(rgb(RED));
-        let label = if busy { t("Stop") } else { t("Record") };
+        let label = match (busy, is_free) {
+            (true, _) => t("Stop"),
+            (_, true) => t("Take character"),
+            _ => t("Record"),
+        };
         let back = mix(mix(s.accent, s.accent_hover, amount), red, on);
         let front = mix(s.on_accent, white(), on);
         div()
@@ -616,9 +632,10 @@ impl Studio {
             .text_color(front)
             .text_size(px(14.))
             .font_weight(FontWeight::BOLD)
-            .child(match busy {
-                true => icon("stop", 20., front).into_any_element(),
-                false => dot(11., red).into_any_element(),
+            .children(match (busy, is_free) {
+                (true, _) => Some(icon("stop", 20., front).into_any_element()),
+                (_, true) => None,
+                _ => Some(dot(11., red).into_any_element()),
             })
             .child(label)
             .on_hover(on_hover)

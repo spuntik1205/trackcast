@@ -512,6 +512,31 @@ impl Studio {
         is_other.then(|| open.dub.board.person(speaker)).flatten()
     }
 
+    /// Whether the user may record this line. In a session the character has to be theirs, so
+    /// that no two people dub the same one.
+    fn may_record(&self, clip: &Clip) -> bool {
+        self.open.as_ref().is_some_and(|open| {
+            let speaker = open.dub.board.cast.get(&clip.character);
+            // Before a guest is in, their own list says nothing about the session.
+            let is_theirs = |live: &Live| live.is_in && speaker == Some(&open.me.id);
+            open.live.as_ref().is_none_or(is_theirs)
+        })
+    }
+
+    /// Whether a guest does not know yet who has which character.
+    fn is_connecting(&self) -> bool {
+        let live = self.open.as_ref().and_then(|open| open.live.as_ref());
+        live.is_some_and(|live| !live.is_in)
+    }
+
+    /// Whether the character has to be taken before this line can be recorded, and can be.
+    fn is_free(&self, clip: &Clip) -> bool {
+        self.open.as_ref().is_some_and(|open| {
+            open.live.as_ref().is_some_and(|live| live.is_in)
+                && !open.dub.board.cast.contains_key(&clip.character)
+        })
+    }
+
     fn toggle_recording(&mut self, cx: &mut Context<Self>) {
         if self.is_recording() {
             return self.stop_recording(true, cx);
@@ -519,9 +544,19 @@ impl Studio {
         let Some(clip) = self.clip().cloned() else {
             return;
         };
+        if self.is_connecting() {
+            return notify(t("Connecting…"), cx);
+        }
         if let Some(person) = self.taken_by(&clip) {
             let name = person.name.clone();
             return notify(tf("{} speaks this character.", &[&name]), cx);
+        }
+        if self.is_free(&clip) {
+            // Whoever is first gets it. The host's answer turns the button into "Record".
+            return self.toggle_role(clip.character, cx);
+        }
+        if !self.may_record(&clip) {
+            return;
         }
         if clip.end_ms - clip.start_ms + LEAD + 2000 > MAX_TAKE_SECONDS as u64 * 1000 {
             return notify(t("This line is too long to be recorded in one go."), cx);
@@ -665,7 +700,7 @@ impl Studio {
         let Some(clip) = self.clip().cloned() else {
             return;
         };
-        if self.taken_by(&clip).is_some() || self.is_recording() {
+        if !self.may_record(&clip) || self.is_recording() {
             return;
         }
         let Some(open) = &mut self.open else {
@@ -724,8 +759,31 @@ impl Studio {
         let Some(open) = &mut self.open else {
             return;
         };
+        let recording = open.recording.as_ref();
+        if recording.is_some_and(|recording| recording.clip.character == character) {
+            return;
+        }
         let speaker = open.dub.board.cast.get(&character);
         let is_mine = speaker == Some(&open.me.id);
+        if let Some(live) = &open.live {
+            // Only the host can say who gets it.
+            if live.is_lost || !live.is_in {
+                return notify(
+                    t("Characters can be changed once you are connected to the host."),
+                    cx,
+                );
+            }
+            // Afterwards the host would not take them any more.
+            if is_mine && live.unsent > 0 {
+                return notify(
+                    tf(
+                        "Recordings on their way to the host: {}. Give the character back after that.",
+                        &[&live.unsent],
+                    ),
+                    cx,
+                );
+            }
+        }
         match &open.live {
             Some(live) if speaker.is_none() => live.session.claim(character),
             Some(live) if is_mine || live.session.is_host => live.session.release(character),
@@ -1555,6 +1613,26 @@ mod tests {
         wait(cx, "did not get the role", &|studio| {
             studio.open.as_ref().unwrap().dub.board.cast.len() == 1
         });
+        // Nobody has the first character, so the button takes it before it records.
+        let first = clips[0].character;
+        cx.update_window(any, |_, window, cx| {
+            window.render_frame(cx);
+            studio.update(cx, |studio, cx| {
+                assert!(studio.is_free(&clips[0]) && !studio.may_record(&clips[0]));
+                studio.bring_back(cx);
+                let open = studio.open.as_ref().unwrap();
+                assert_eq!(open.dub.board.takes[&clips[0].id].id, his.id);
+            });
+            window.click("record", cx);
+        })
+        .unwrap();
+        wait(cx, "did not take it", &|studio| {
+            let open = studio.open.as_ref().unwrap();
+            open.dub.board.cast.get(&first) == Some(&open.me.id)
+        });
+        studio.read_with(cx, |studio, _| {
+            assert!(!studio.is_recording() && studio.may_record(&clips[0]));
+        });
         // The own one from before is chosen again, and then the rest is recorded.
         cx.update_window(any, |_, window, cx| {
             window.render_frame(cx);
@@ -1562,12 +1640,22 @@ mod tests {
         })
         .unwrap();
         studio.update(cx, |studio, cx| {
-            for (index, clip) in [&clips[1], &clips[3]].into_iter().enumerate() {
+            for (index, clip) in clips[1..].iter().enumerate() {
                 let level = 0.6 + index as f32 * 0.1;
                 studio.keep(clip.id, clip.start_ms, quiet(level), cx);
             }
             studio.board_changed(cx);
             assert!(studio.open.as_ref().unwrap().is_done());
+            // Giving it back now would make the host refuse them.
+            studio.toggle_role(first, cx);
+            let live = studio.open.as_mut().unwrap().live.as_mut().unwrap();
+            live.is_lost = true;
+            studio.toggle_role(first, cx);
+            // As before the first state.
+            let live = studio.open.as_mut().unwrap().live.as_mut().unwrap();
+            (live.is_lost, live.is_in) = (false, false);
+            assert!(!studio.may_record(&clips[0]) && !studio.is_free(&clips[0]));
+            studio.open.as_mut().unwrap().live.as_mut().unwrap().is_in = true;
         });
         wait(cx, "nothing is on its way", &|studio| {
             let live = studio.open.as_ref().unwrap().live.as_ref();
@@ -1588,12 +1676,13 @@ mod tests {
             let left = end.saturating_duration_since(Instant::now());
             if let Event::State { board, online } = hosting.events.recv_timeout(left).unwrap()
                 && online.len() == 1
-                && board.takes.len() == 3
+                && board.takes.len() == 4
             {
                 break board;
             }
         };
         assert_eq!(board.takes[&clips[0].id].id, alone);
+        assert_eq!(board.cast.len(), 2, "given back too early");
         for take in board.takes.values() {
             read_take(&ben.dir, &take.id).unwrap();
         }
@@ -1604,7 +1693,7 @@ mod tests {
             window.render_frame(cx);
             studio.read_with(cx, |studio, _| {
                 assert!(studio.dialog == Some(Dialog::Export));
-                assert_eq!(studio.open.as_ref().unwrap().dub.board.takes.len(), 3);
+                assert_eq!(studio.open.as_ref().unwrap().dub.board.takes.len(), 4);
             });
         })
         .unwrap();
@@ -1782,6 +1871,14 @@ mod tests {
         });
         show(&mut cx, Dialog::Session);
         picture(&mut cx, "host");
+        cx.update(|cx| {
+            studio.update(cx, |studio, cx| {
+                studio.dialog = None;
+                let clip = studio.open.as_ref().unwrap().dub.project.clips[3].id;
+                studio.select(Some(clip), cx);
+            })
+        });
+        picture(&mut cx, "free");
         cx.update(|cx| {
             studio.update(cx, |studio, cx| {
                 let open = studio.open.as_mut().unwrap();

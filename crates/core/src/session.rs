@@ -594,7 +594,11 @@ impl Hub {
 
     fn obey(&mut self, command: Command) -> bool {
         let Topic {
-            board, project, me, ..
+            board,
+            project,
+            dir,
+            me,
+            ..
         } = &mut self.topic;
         match command {
             Command::Claim(character) => board.claim(project, character, &me.id),
@@ -606,7 +610,15 @@ impl Hub {
                 is_gone
             }
             Command::Record(take) => {
-                board.takes.insert(take.clip, take);
+                let clip = project.clip(take.clip);
+                let speaker = clip.and_then(|clip| board.cast.get(&clip.character));
+                if speaker == Some(&me.id) || board.accepts(project, &take) {
+                    board.takes.insert(take.clip, take);
+                } else if put_aside(dir, vec![take]).is_ok() {
+                    // Somebody else got the character in the meantime.
+                    let _ = self.events.send(Event::Aside(1));
+                }
+                // The app showed it as chosen until now.
                 true
             }
             Command::Leave => false,
@@ -673,10 +685,7 @@ impl Hub {
                 let latest = there.map_or(0, |there| there.at + 1);
                 take.at = take.at.min((now() + 3600).max(latest));
                 let is_new = self.removed.get(&take.id).is_none_or(|at| *at < take.at);
-                let is_fine = is_new
-                    && take.is_sensible(project)
-                    && board.may_record(project, take.clip, person)
-                    && board.wants(&take);
+                let is_fine = is_new && take.is_sensible(project) && board.accepts(project, &take);
                 if is_fine && receive_take(dir, &take.id, &wav).is_ok() {
                     let before = board.takes.insert(take.clip, take);
                     // The host's own work is not lost when a friend speaks the line again.
@@ -887,16 +896,9 @@ impl Guest {
 
     /// Whether the host should get this one, going by what they have.
     fn fits(&self, board: &Board, take: &Take) -> bool {
-        let is_better = match self.early.contains(&take.id) {
-            true => {
-                let there = board.takes.get(&take.clip);
-                there.is_none_or(|there| there.by == take.by && there.at < take.at)
-            }
-            false => board.wants(take),
-        };
-        is_better
+        board.accepts(&self.topic.project, take)
+            && (!self.early.contains(&take.id) || board.is_gap_or_own(take))
             && !self.confirmed.contains(&take.id)
-            && board.may_record(&self.topic.project, take.clip, &self.topic.me.id)
     }
 
     fn stay(&mut self, mut line: Line, secret: &str, inputs: &Receiver<Input>) -> Result<(), End> {
@@ -1297,8 +1299,13 @@ mod tests {
         let aside: Vec<_> = crate::dub::read_aside(&ben.dub.dir);
         assert!(ben.has(&his) && ben.has(&taken) && aside.len() == 2);
 
-        // He can still choose his own, and then she keeps hers aside.
+        // He can still choose his own once the character is his, and then she keeps hers aside.
         ben.dub.board = board;
+        let a = ben.dub.project.characters[0].id;
+        ben_in.claim(a);
+        until(&ben_in, "his character", |board, _| {
+            board.cast.get(&a) == Some(&ben.me.id)
+        });
         let again = ben.dub.bring_back(his.clip, false).unwrap();
         ben_in.record(again.clone());
         until(&hosting, "brought back", |board, _| {
@@ -1309,6 +1316,61 @@ mod tests {
         });
         let aside = crate::dub::read_aside(&ann.dub.dir);
         assert_eq!(aside, [hers]);
+    }
+
+    #[test]
+    fn only_one_person_dubs_a_character() {
+        let (mut ann, mut ben) = (User::new("Ann"), User::new("Ben"));
+        let mut eve = User::new("Eve");
+        let (hosting, code) = host(&ann);
+        let (ben_in, eve_in) = (join(ben.topic(), &code), join(eve.topic(), &code));
+        until(&hosting, "all here", |_, online| online.len() == 3);
+        let a = ann.dub.project.characters[0].id;
+        // Nobody has the character. The first recording stays, whoever comes later.
+        let first = ben.say(0, 0.3, 1);
+        ben_in.record(first.clone());
+        until(&eve_in, "the first", |board, _| {
+            board.takes.get(&first.clip) == Some(&first)
+        });
+        let mut second = eve.say(0, 0.4, 1);
+        second.at = first.at + 50;
+        eve_in.record(second);
+        hear(&eve_in, "hers aside", |event| {
+            matches!(event, Event::Aside(1))
+        });
+        let mut third = ann.say(0, 0.5, 1);
+        third.at = first.at + 90;
+        hosting.record(third.clone());
+        hear(&hosting, "the host's aside", |event| {
+            matches!(event, Event::Aside(1))
+        });
+        let board = until(&hosting, "still the first", |_, _| true);
+        assert_eq!(board.takes[&first.clip], first);
+        assert_eq!(crate::dub::read_aside(&ann.dub.dir), [third]);
+
+        // Both want it at the same moment, and one of them gets it.
+        ben_in.claim(a);
+        eve_in.claim(a);
+        let taken = |board: &Board, _: &[String]| board.cast.contains_key(&a);
+        let owner = until(&hosting, "taken", taken).cast[&a].clone();
+        for session in [&ben_in, &eve_in] {
+            assert_eq!(until(session, "taken", taken).cast[&a], owner);
+        }
+        let (winner, wins, loser, loses) = match owner == ben.me.id {
+            true => (&mut ben, &ben_in, &mut eve, &eve_in),
+            false => (&mut eve, &eve_in, &mut ben, &ben_in),
+        };
+        let mut unwanted = loser.say(4, 0.6, 1);
+        unwanted.at += 100;
+        loses.record(unwanted.clone());
+        hear(loses, "too late", |event| matches!(event, Event::Aside(1)));
+        let mut better = winner.say(0, 0.7, 1);
+        better.at = first.at + 10;
+        wins.record(better.clone());
+        let board = until(&hosting, "the speaker's own", |board, _| {
+            board.takes[&first.clip] == better
+        });
+        assert!(!board.takes.contains_key(&unwanted.clip));
     }
 
     #[test]
@@ -1403,7 +1465,13 @@ mod tests {
         let late = there.at;
         let (hosting, code) = host(&ann);
         let ben_in = join(ben.topic(), &code);
-        let board = until(&ben_in, "in", |_, online| online.len() == 2);
+        until(&ben_in, "in", |_, online| online.len() == 2);
+        // Only then he may replace what she recorded.
+        let a = ben.dub.project.characters[0].id;
+        ben_in.claim(a);
+        let board = until(&ben_in, "his character", |board, _| {
+            board.cast.contains_key(&a)
+        });
         let (first, unwanted) = (ben.say(0, 0.3, 1), ben.say(2, 0.4, 1));
         ben_in.record(first.clone());
         ben_in.record(unwanted.clone());

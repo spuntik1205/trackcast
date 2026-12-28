@@ -132,13 +132,23 @@ impl Board {
         false
     }
 
-    /// Lines of characters that nobody has taken are for everyone.
-    pub fn may_record(&self, project: &Project, clip: u32, person: &str) -> bool {
-        let Some(clip) = project.clip(clip) else {
+    /// Whether this recording may become the chosen one. Only who has taken the character
+    /// replaces what others recorded. While nobody has, recordings from before only fill gaps.
+    pub fn accepts(&self, project: &Project, take: &Take) -> bool {
+        let Some(clip) = project.clip(take.clip) else {
             return false;
         };
-        let speaker = self.cast.get(&clip.character);
-        speaker.is_none_or(|speaker| speaker == person)
+        let is_allowed = match self.cast.get(&clip.character) {
+            Some(speaker) => *speaker == take.by,
+            None => self.is_gap_or_own(take),
+        };
+        is_allowed && self.wants(take)
+    }
+
+    /// Whether nobody else's recording is in the place of this one.
+    pub fn is_gap_or_own(&self, take: &Take) -> bool {
+        let there = self.takes.get(&take.clip);
+        there.is_none_or(|there| there.by == take.by)
     }
 
     /// Whether this recording should replace the one there is, if any.
