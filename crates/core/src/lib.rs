@@ -33,6 +33,8 @@ pub struct Progress {
     cancelled: AtomicBool,
     /// Programs working for this job.
     children: Mutex<Vec<Weak<Mutex<Child>>>>,
+    /// Parts of this job, which are cancelled with it.
+    parts: Mutex<Vec<Weak<Progress>>>,
 }
 
 impl Progress {
@@ -53,6 +55,24 @@ impl Progress {
                 let _ = child.lock().unwrap().kill();
             }
         }
+        for part in self.parts.lock().unwrap().drain(..) {
+            if let Some(part) = part.upgrade() {
+                part.cancel();
+            }
+        }
+    }
+
+    /// A part of this job that can also be cancelled alone.
+    pub(crate) fn part(&self) -> Arc<Self> {
+        let part = Arc::new(Self::default());
+        let mut parts = self.parts.lock().unwrap();
+        parts.retain(|part| part.strong_count() > 0);
+        parts.push(Arc::downgrade(&part));
+        // Checked under the lock, as in `watch`.
+        if self.cancelled.load(Ordering::Relaxed) {
+            part.cancel();
+        }
+        part
     }
 
     /// Makes `cancel` stop `child`, at once if the job is already cancelled.

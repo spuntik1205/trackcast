@@ -3,6 +3,8 @@
 //! They run as separate processes so a damaged file cannot take the app down,
 //! and so builds need no native libraries on any platform.
 
+mod pieces;
+
 use crate::{
     Progress,
     i18n::{t, tf},
@@ -11,14 +13,17 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     fs::File,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
+    thread::JoinHandle,
+    time::Duration,
 };
 
 /// Mono 48 kHz, as in existing Choicer Voicer packs.
@@ -31,6 +36,10 @@ const VIDEO_FORMATS: &str =
     "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,ogg,mpegts,mpeg,flv,asf,mxf,rm";
 /// Silence where the track starts late or has gaps, so sound stays with the picture.
 const KEEP_TIMES: &str = "aresample=async=1:first_pts=0";
+/// Ogg would move sound that starts late to the beginning.
+const VORBIS: [&str; 6] = ["-c:a", "libvorbis", "-q:a", "5", "-af", KEEP_TIMES];
+/// The most frames between two keyframes of Theora.
+const THEORA_GOP: u64 = 48;
 /// A longer duration is not believed without looking at the frames.
 const LONG_MS: u64 = 24 * 3_600_000;
 /// Pixels are not believed to be further from square than this.
@@ -63,11 +72,12 @@ pub enum Quality {
 }
 
 impl Quality {
+    /// For the preset `veryfast`, which needs 2 less than `medium` to look the same.
     fn crf(self) -> &'static str {
         match self {
-            Self::Small => "28",
-            Self::Balanced => "24",
-            Self::High => "20",
+            Self::Small => "26",
+            Self::Balanced => "22",
+            Self::High => "18",
         }
     }
 }
@@ -190,26 +200,61 @@ fn run_for<T>(
     progress: &Progress,
     read: impl FnOnce(ChildStdout) -> Result<T>,
 ) -> Result<T> {
-    progress.check()?;
-    let (decoder, stdout) = spawn(command.stderr(Stdio::piped()))?;
-    progress.watch(&decoder.child);
-    let stderr = decoder.child.lock().unwrap().stderr.take();
-    let mut stderr = stderr.context("ffmpeg gave no output")?;
-    let errors = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stderr.read_to_end(&mut text);
-        text
-    });
-    let value = read(stdout);
-    progress.check()?;
-    let value = value?;
-    let status = decoder.child.lock().unwrap().wait()?;
-    let errors = errors.join().unwrap_or_default();
-    progress.check()?;
-    if status.success() {
+    let (program, stdout) = Program::start(command, progress)?;
+    program.finish(read(stdout), progress)
+}
+
+/// Like [`run_for`], while `feed` writes the program's input on a thread of its own.
+fn run_fed<T>(
+    command: &mut Command,
+    progress: &Progress,
+    feed: impl FnOnce(ChildStdin) -> Result<()> + Send,
+    read: impl FnOnce(ChildStdout) -> Result<T>,
+) -> Result<T> {
+    let (program, stdout) = Program::start(command.stdin(Stdio::piped()), progress)?;
+    let stdin = program.decoder.child.lock().unwrap().stdin.take();
+    let stdin = stdin.context("ffmpeg takes no input")?;
+    std::thread::scope(|scope| {
+        let feeder = scope.spawn(|| feed(stdin));
+        // Once the program is gone, so is the reader of the pipe, and `feed` ends too.
+        let value = program.finish(read(stdout), progress)?;
+        feeder.join().expect("the input's thread panicked")?;
         Ok(value)
-    } else {
-        Err(ffmpeg_error(&errors))
+    })
+}
+
+struct Program {
+    decoder: Decoder,
+    errors: JoinHandle<Vec<u8>>,
+}
+
+impl Program {
+    fn start(command: &mut Command, progress: &Progress) -> Result<(Self, ChildStdout)> {
+        progress.check()?;
+        let (decoder, stdout) = spawn(command.stderr(Stdio::piped()))?;
+        progress.watch(&decoder.child);
+        let stderr = decoder.child.lock().unwrap().stderr.take();
+        let mut stderr = stderr.context("ffmpeg gave no output")?;
+        let errors = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            text
+        });
+        Ok((Self { decoder, errors }, stdout))
+    }
+
+    /// Waits for the end, or stops the program if its output could not be read.
+    fn finish<T>(self, value: Result<T>, progress: &Progress) -> Result<T> {
+        progress.check()?;
+        let value = value?;
+        let status = self.decoder.wait()?;
+        let errors = self.errors.join().unwrap_or_default();
+        progress.check()?;
+        if status.success() {
+            Ok(value)
+        } else {
+            Err(ffmpeg_error(&errors))
+        }
     }
 }
 
@@ -375,6 +420,18 @@ pub struct Decoder {
     child: Arc<Mutex<Child>>,
 }
 
+impl Decoder {
+    /// Gives the lock back between looks, because `Progress::cancel` needs it.
+    fn wait(&self) -> std::io::Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.child.lock().unwrap().try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 impl Drop for Decoder {
     fn drop(&mut self) {
         let mut child = self.child.lock().unwrap();
@@ -384,10 +441,13 @@ impl Drop for Decoder {
 }
 
 fn spawn(command: &mut Command) -> Result<(Decoder, ChildStdout)> {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(start_error)?;
+    // On macOS a program that starts at the same moment could inherit the pipes of this one,
+    // and keep them open.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let turn = ONE_AT_A_TIME.lock().unwrap();
+    let child = command.stdout(Stdio::piped()).spawn();
+    drop(turn);
+    let mut child = child.map_err(start_error)?;
     let stdout = child.stdout.take().context("ffmpeg gave no output")?;
     let child = Arc::new(Mutex::new(child));
     Ok((Decoder { child }, stdout))
@@ -534,6 +594,8 @@ fn still(
         width / 2
     );
     let mut command = ffmpeg();
+    // For so few frames, starting more threads takes longer than they save.
+    command.args(["-threads", "1"]);
     video_input_at(&mut command, video, ms);
     // Without `-update`, a `%d` in the path would be replaced by a number.
     command
@@ -760,7 +822,7 @@ fn h264(command: &mut Command, info: &MediaInfo, quality: Quality) {
             "-c:v",
             "libx264",
             "-preset",
-            "medium",
+            "veryfast",
             "-crf",
             quality.crf(),
         ]);
@@ -780,21 +842,53 @@ pub fn encode_ogv(
         ));
     }
     let info = probe_for(video, progress)?;
+    let highest = Cell::new(0.0);
+    let report = |fraction: f64| {
+        highest.set(fraction.max(highest.get()));
+        report(highest.get());
+    };
+    if info.video_codec != "theora" {
+        match pieces::encode_ogv(video, &info, track, target, progress, &report) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                progress.check()?;
+                // One program for everything is slow, but copes with more.
+                eprintln!("Exporting without pieces: {error:#}");
+            }
+        }
+    }
     let mut command = ffmpeg();
     video_input(&mut command, video);
     command.args(["-map", "0:v:0"]);
     if info.video_codec == "theora" {
         command.args(["-c:v", "copy"]);
     } else {
-        command
-            .args(["-vf", &picture_filter(&info), "-pix_fmt", "yuv420p"])
-            .args(["-c:v", "libtheora", "-q:v", "7", "-g", "48"]);
+        command.args(["-vf", &picture_filter(&info), "-pix_fmt", "yuv420p"]);
+        theora(&mut command);
     }
-    // Ogg would move sound that starts late to the beginning.
-    let codec = ["-c:a", "libvorbis", "-q:a", "5", "-af", KEEP_TIMES];
-    map_audio(&mut command, &info, track, &codec);
+    map_audio(&mut command, &info, track, &VORBIS);
     command.args(["-f", "ogg"]);
-    transcode(&mut command, target, info.duration_ms, progress, report)
+    transcode(&mut command, target, info.duration_ms, progress, &report)
+}
+
+fn theora(command: &mut Command) {
+    static HAS_SPEED: OnceLock<bool> = OnceLock::new();
+    let has_speed = || {
+        let help = run(self::command("ffmpeg").args(["-hide_banner", "-h", "encoder=libtheora"]));
+        help.is_ok_and(|text| String::from_utf8_lossy(&text).contains("-speed_level"))
+    };
+    command.args([
+        "-c:v",
+        "libtheora",
+        "-q:v",
+        "7",
+        "-g",
+        &THEORA_GOP.to_string(),
+    ]);
+    // Looks the same as the slowest level.
+    if *HAS_SPEED.get_or_init(has_speed) {
+        command.args(["-speed_level", "2"]);
+    }
 }
 
 fn map_audio(command: &mut Command, info: &MediaInfo, track: usize, codec: &[&str]) {
