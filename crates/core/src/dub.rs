@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, TryLockError},
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -243,7 +244,9 @@ impl Dub {
                 Ok(board) => (board, false),
                 Err(_) => (Board::default(), true),
             },
-            Err(_) => (Board::default(), false),
+            Err(error) if error.kind() == ErrorKind::NotFound => (Board::default(), false),
+            // It may well work the next time, so nothing is touched.
+            Err(error) => return Err(error.into()),
         };
         board.fit(&project);
         board
@@ -310,7 +313,15 @@ impl Dub {
 
     /// Deletes recordings that were replaced.
     fn tidy(&self) {
-        let aside = read_aside(&self.dir);
+        let path = self.dir.join("aside.json");
+        let aside = match fs::read(path) {
+            Ok(json) => serde_json::from_slice::<Vec<Take>>(&json).ok(),
+            Err(error) => (error.kind() == ErrorKind::NotFound).then(Vec::new),
+        };
+        // Without knowing what is in there, nothing is deleted.
+        let Some(aside) = aside else {
+            return;
+        };
         let used = |name: &str| {
             self.board
                 .takes
@@ -353,15 +364,16 @@ impl Dub {
     }
 
     /// Chooses the recording again that was put aside for a line, and puts the present one
-    /// aside if it is by the same person.
-    pub fn bring_back(&mut self, clip: u32) -> Result<Take> {
+    /// aside if it is by the same person, or in any case with `keep_all`.
+    pub fn bring_back(&mut self, clip: u32, keep_all: bool) -> Result<Take> {
         let mut aside = read_aside(&self.dir);
         let at = aside.iter().position(|take| take.clip == clip);
         let mut take = aside.remove(at.context(t("The recording could not be read"))?);
         read_take(&self.dir, &take.id)?;
         let present = self.board.takes.get(&clip);
         take.at = now().max(present.map_or(0, |present| present.at) + 1);
-        aside.extend(present.filter(|present| present.by == take.by).cloned());
+        let stays = |present: &&Take| keep_all || present.by == take.by;
+        aside.extend(present.filter(stays).cloned());
         self.board.takes.insert(clip, take.clone());
         self.save()?;
         write_aside(&self.dir, &aside)?;
@@ -439,7 +451,7 @@ pub fn save_board(dir: &Path, board: &Board) -> Result<()> {
     write_atomic(&dir.join("board.json"), &serde_json::to_vec_pretty(board)?)
 }
 
-/// Own recordings that gave way to those of others. They can be brought back.
+/// Recordings that gave way to others. They can be brought back.
 pub fn read_aside(dir: &Path) -> Vec<Take> {
     let json = fs::read(dir.join("aside.json")).unwrap_or_default();
     serde_json::from_slice(&json).unwrap_or_default()

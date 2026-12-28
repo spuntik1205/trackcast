@@ -119,6 +119,9 @@ A guest asks with `need` for whatever is in the state and not on its disk.
 - A guest who loses the connection tries again every 3 seconds, and then sends what
   was done in the meantime. What was in a `state` before and is not any more was removed
   by somebody, and is not sent again.
-- What a guest recorded before joining only fills lines that have no recording yet, so
-  that joining never replaces the work of others. The app keeps the rest aside.
+- What a guest recorded before joining only fills lines that have no recording yet or an
+  older one of their own, so that joining never replaces the work of others. The app
+  keeps the rest aside.
+- The host answers a recording it does not take with `{"type": "refused", "take": "id"}`.
+  That includes one that was deleted during the session, unless its `at` is newer.
 - Everyone keeps all recordings, so anybody can go on alone or as the next host.

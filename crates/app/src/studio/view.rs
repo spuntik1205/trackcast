@@ -553,7 +553,7 @@ impl Studio {
                                 IconButton::new(
                                     "bring-back",
                                     "schedule",
-                                    t("Use my other recording"),
+                                    t("Use the other recording"),
                                 )
                                 .disabled(busy || taken.is_some())
                                 .on_click(cx.listener(|this, _, _, cx| this.bring_back(cx))),

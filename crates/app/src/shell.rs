@@ -230,13 +230,16 @@ impl Shell {
                 .unwrap_or(true)
         });
         let studio = cx.new(|cx| Studio::new(window, cx));
-        cx.on_app_quit(|this: &mut Self, cx| {
-            if !this.editor.update(cx, |editor, cx| editor.may_close(cx)) {
+        // Closing the window lets go of the pages, so this holds on to them until the end.
+        let pages = (editor.clone(), studio.clone());
+        App::on_app_quit(cx, move |cx| {
+            let (editor, studio) = &pages;
+            if !editor.update(cx, |editor, cx| editor.may_close(cx)) {
                 // Quit from outside, with no window to wait in: the task needs a moment
                 // to stop ffmpeg and remove what it has written.
                 std::thread::sleep(Duration::from_millis(1500));
             }
-            std::thread::sleep(this.studio.update(cx, |studio, _| studio.quit()));
+            std::thread::sleep(studio.update(cx, |studio, _| studio.quit()));
             async {}
         })
         .detach();

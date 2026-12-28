@@ -196,13 +196,27 @@ fn recordings_are_not_lost() {
     let second = dub.record(lines[0], 0, &tone(900., 0.5), &me.id).unwrap();
     let mut dub = open("old.tcast", "old");
     assert_eq!(dub.board.takes[&lines[0]], second);
-    assert_eq!(dub.bring_back(lines[0]).unwrap().id, first.id);
+    assert_eq!(dub.bring_back(lines[0], false).unwrap().id, first.id);
     assert_eq!(read_aside(&dub.dir), std::slice::from_ref(&second));
-    assert_eq!(dub.bring_back(lines[0]).unwrap().id, second.id);
+    assert_eq!(dub.bring_back(lines[0], false).unwrap().id, second.id);
+
+    // Neither is one by somebody else, for whoever has the only copy.
+    let theirs = dub.record(lines[0], 0, &tone(700., 0.5), "ab").unwrap();
+    assert_eq!(dub.bring_back(lines[0], true).unwrap().id, first.id);
+    assert_eq!(read_aside(&dub.dir), [theirs]);
+    let count = || std::fs::read_dir(at("old/takes")).unwrap().count();
+    std::fs::write(at("old/aside.json"), "[").unwrap();
+    let before = count();
+    open("old.tcast", "old");
+    assert_eq!(count(), before);
+    // A list that is a folder cannot be read, whoever runs this.
+    std::fs::rename(at("old/board.json"), at("kept.json")).unwrap();
+    std::fs::create_dir(at("old/board.json")).unwrap();
+    assert!(Dub::open(&at("old.tcast"), "old", &at("old"), &progress).is_err());
+    assert_eq!(count(), before);
+    std::fs::remove_dir(at("old/board.json")).unwrap();
 
     // A list that cannot be read does not cost the recordings.
-    let count = || std::fs::read_dir(at("old/takes")).unwrap().count();
-    let before = count();
     std::fs::write(at("old/board.json"), "{").unwrap();
     for _ in 0..2 {
         assert!(open("old.tcast", "old").board.takes.is_empty());

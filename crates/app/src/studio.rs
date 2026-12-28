@@ -64,7 +64,7 @@ struct Open {
     take: Option<(String, Vec<f32>)>,
     /// Pictures of other people, next to the text they were made from.
     faces: HashMap<String, (String, Option<Arc<RenderImage>>)>,
-    /// Own recordings that gave way to those of others.
+    /// Recordings that gave way to others.
     aside: Vec<Take>,
     _lock: Lock,
 }
@@ -86,6 +86,14 @@ struct Live {
     told_finished: bool,
     told_free: bool,
     _events: Task<()>,
+}
+
+impl Live {
+    fn record(&mut self, take: Take) {
+        self.session.record(take);
+        // Until the session has counted for itself.
+        self.unsent += usize::from(!self.session.is_host);
+    }
 }
 
 struct Recording {
@@ -620,8 +628,8 @@ impl Studio {
         };
         match open.dub.record(clip, start_ms, &voice, &open.me.id) {
             Ok(take) => {
-                if let Some(live) = &open.live {
-                    live.session.record(take);
+                if let Some(live) = &mut open.live {
+                    live.record(take);
                 }
             }
             Err(error) => notify(
@@ -646,13 +654,13 @@ impl Studio {
         self.board_changed(cx);
     }
 
-    /// Whether there is an own recording of this line that gave way to another.
+    /// Whether there is a recording of this line that gave way to another.
     fn is_aside(&self, clip: u32) -> bool {
         let open = self.open.as_ref();
         open.is_some_and(|open| open.aside.iter().any(|take| take.clip == clip))
     }
 
-    /// Chooses the own recording again that gave way.
+    /// Chooses the recording again that gave way.
     fn bring_back(&mut self, cx: &mut Context<Self>) {
         let Some(clip) = self.clip().cloned() else {
             return;
@@ -663,10 +671,13 @@ impl Studio {
         let Some(open) = &mut self.open else {
             return;
         };
-        match open.dub.bring_back(clip.id) {
+        // A guest does not have the only copy of what others recorded.
+        let live = open.live.as_ref();
+        let keep_all = live.is_none_or(|live| live.session.is_host);
+        match open.dub.bring_back(clip.id, keep_all) {
             Ok(take) => {
-                if let Some(live) = &open.live {
-                    live.session.record(take);
+                if let Some(live) = &mut open.live {
+                    live.record(take);
                 }
             }
             Err(error) => notify(describe(&error), cx),
@@ -806,8 +817,14 @@ impl Studio {
 
     fn session_over(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.open
-            && open.live.take().is_some()
+            && let Some(live) = open.live.take()
         {
+            // The newest state may not have been looked at yet.
+            while let Ok(event) = live.session.events.try_recv() {
+                if let Event::State { board, .. } = event {
+                    open.dub.board = board;
+                }
+            }
             // What has not arrived will not come any more.
             if let Err(error) = open.dub.drop_missing() {
                 notify(tf("Could not save: {}", &[&describe(&error)]), cx);
@@ -826,7 +843,8 @@ impl Studio {
         let Some(live) = open.live.as_mut() else {
             return;
         };
-        if live.session.is_host || !live.is_in || live.unsent > 0 {
+        let waits = live.is_lost || live.unsent > 0 || open.recording.is_some();
+        if live.session.is_host || !live.is_in || waits {
             return;
         }
         if live.is_leaving {
@@ -844,6 +862,7 @@ impl Studio {
     /// Takes in what the session has to tell. False once it is over.
     fn listen(&mut self, cx: &mut Context<Self>) -> bool {
         let mut board_changed = false;
+        let mut aside = 0;
         loop {
             let Some(open) = &mut self.open else {
                 return false;
@@ -858,6 +877,7 @@ impl Studio {
                 Event::State { board, online } => {
                     if !live.is_in {
                         self.dialog = None;
+                        self.refocus = true;
                     }
                     (live.is_in, live.is_lost) = (true, false);
                     let before = std::mem::replace(&mut live.online, online);
@@ -875,16 +895,15 @@ impl Studio {
                     }
                 }
                 Event::Sound => board_changed = true,
-                Event::Unsent(count) => live.unsent = count,
+                Event::Unsent { count, heard } => {
+                    // Otherwise something was recorded since.
+                    if heard == live.session.recorded() {
+                        live.unsent = count;
+                    }
+                }
                 Event::Aside(count) => {
                     open.aside = read_aside(&open.dub.dir);
-                    notify(
-                        tf(
-                            "Others had recorded some of the same lines. Your recordings that were put aside: {}. You can choose them again at the line.",
-                            &[&count],
-                        ),
-                        cx,
-                    );
+                    aside += count;
                 }
                 Event::Findable(findable) => live.is_findable = findable,
                 Event::Lost => {
@@ -907,6 +926,16 @@ impl Studio {
             self.board_changed(cx);
         }
         self.check_finished(cx);
+        // At the end, because every message replaces the one before.
+        if aside > 0 {
+            notify(
+                tf(
+                    "Recordings that gave way to others: {}. The clock button at a line brings them back.",
+                    &[&aside],
+                ),
+                cx,
+            );
+        }
         self.open.as_ref().is_some_and(|open| open.live.is_some())
     }
 

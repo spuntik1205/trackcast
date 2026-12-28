@@ -93,6 +93,10 @@ enum Text {
     Need {
         takes: Vec<String>,
     },
+    /// The host did not take this recording.
+    Refused {
+        take: String,
+    },
     /// The host has ended the session.
     Bye,
 }
@@ -208,8 +212,9 @@ pub enum Event {
     State { board: Board, online: Vec<String> },
     /// The sound of a recording has arrived.
     Sound,
-    /// How many own recordings the host does not have yet, for a guest. At 0 they may leave.
-    Unsent(usize),
+    /// For a guest: how many own recordings the host does not have yet. At 0 they may leave.
+    /// `heard` is how many calls of `Session::record` this already counts.
+    Unsent { count: usize, heard: u64 },
     /// Own recordings gave way to those of others, and can be brought back.
     Aside(usize),
     /// Whether friends can find this session, for the host.
@@ -234,6 +239,7 @@ pub struct Session {
     pub code: Code,
     commands: Sender<Input>,
     pub events: Receiver<Event>,
+    recorded: AtomicU64,
     stop: Arc<AtomicBool>,
 }
 
@@ -279,7 +285,13 @@ impl Session {
 
     /// Shares a recording that is already stored in the dub's folder.
     pub fn record(&self, take: Take) {
+        self.recorded.fetch_add(1, Ordering::Relaxed);
         let _ = self.commands.send(Input::Mine(Command::Record(take)));
+    }
+
+    /// How often `record` was called.
+    pub fn recorded(&self) -> u64 {
+        self.recorded.load(Ordering::Relaxed)
     }
 
     pub fn remove(&self, clip: u32) {
@@ -308,6 +320,7 @@ impl Session {
             online: vec![topic.me.id.clone()],
             topic,
             guests: HashMap::new(),
+            removed: HashMap::new(),
             events: sender,
         };
         let ended = stop.clone();
@@ -320,6 +333,7 @@ impl Session {
             code,
             commands,
             events,
+            recorded: AtomicU64::new(0),
             stop,
         })
     }
@@ -339,6 +353,7 @@ impl Session {
             code,
             commands,
             events,
+            recorded: AtomicU64::new(0),
             stop,
         }
     }
@@ -547,6 +562,8 @@ struct Hub {
     topic: Topic,
     online: Vec<String>,
     guests: HashMap<u64, (String, Sender<Reply>)>,
+    /// Deleted recordings and their times, which returning guests may still have.
+    removed: HashMap<String, u64>,
     events: Sender<Event>,
 }
 
@@ -582,7 +599,12 @@ impl Hub {
         match command {
             Command::Claim(character) => board.claim(project, character, &me.id),
             Command::Release(character) => board.cast.remove(&character).is_some(),
-            Command::Remove(clip) => board.takes.remove(&clip).is_some(),
+            Command::Remove(clip) => {
+                let gone = board.takes.remove(&clip);
+                let is_gone = gone.is_some();
+                self.removed.extend(gone.map(|take| (take.id, take.at)));
+                is_gone
+            }
             Command::Record(take) => {
                 board.takes.insert(take.clip, take);
                 true
@@ -627,7 +649,10 @@ impl Hub {
                     .takes
                     .get(&clip)
                     .is_some_and(|take| take.by == *person);
-                is_theirs && board.takes.remove(&clip).is_some()
+                let gone = is_theirs.then(|| board.takes.remove(&clip)).flatten();
+                let is_gone = gone.is_some();
+                self.removed.extend(gone.map(|take| (take.id, take.at)));
+                is_gone
             }
             Packet::Text(Text::Need { takes }) => {
                 let takes: HashSet<String> = takes.into_iter().collect();
@@ -639,8 +664,17 @@ impl Hub {
             Packet::Sound(mut take, wav) => {
                 take.by = person.clone();
                 // A clock that is far ahead would win over everything recorded later.
-                take.at = take.at.min(now() + 3600);
-                let is_fine = take.is_sensible(project)
+                let there = board.takes.get(&take.clip);
+                if there.is_some_and(|there| there.id == take.id && there.at >= take.at) {
+                    // It is here already, which the state tells them.
+                    return true;
+                }
+                // Except to replace one that is itself from the future.
+                let latest = there.map_or(0, |there| there.at + 1);
+                take.at = take.at.min((now() + 3600).max(latest));
+                let is_new = self.removed.get(&take.id).is_none_or(|at| *at < take.at);
+                let is_fine = is_new
+                    && take.is_sensible(project)
                     && board.may_record(project, take.clip, person)
                     && board.wants(&take);
                 if is_fine && receive_take(dir, &take.id, &wav).is_ok() {
@@ -654,7 +688,9 @@ impl Hub {
                     let _ = self.events.send(Event::Sound);
                     return true;
                 }
-                false
+                let _ = guest.send(Reply::Text(Text::Refused { take: take.id }));
+                // They showed it as chosen until now.
+                true
             }
             Packet::Text(_) => false,
         }
@@ -705,6 +741,8 @@ struct Guest {
     asked: HashSet<String>,
     pictures: HashMap<String, String>,
     unsent: Option<usize>,
+    /// How many recordings the app has told of.
+    heard: u64,
     was_in: bool,
 }
 
@@ -738,6 +776,7 @@ impl Guest {
             later: Vec::new(),
             pictures: HashMap::new(),
             unsent: None,
+            heard: 0,
             topic,
             events,
             mine,
@@ -808,6 +847,7 @@ impl Guest {
                     }
                     Ok(Input::Mine(command)) => {
                         let removed = self.note(&command);
+                        self.tell_unsent();
                         self.later.extend(match command {
                             Command::Claim(character) => Some(Later::Claim(character)),
                             Command::Release(character) => Some(Later::Release(character)),
@@ -826,6 +866,8 @@ impl Guest {
     fn note(&mut self, command: &Command) -> Option<String> {
         match command {
             Command::Record(take) => {
+                self.heard += 1;
+                self.unsent = None;
                 match self.was_in {
                     true => self.early.remove(&take.id),
                     false => self.early.insert(take.id.clone()),
@@ -846,7 +888,10 @@ impl Guest {
     /// Whether the host should get this one, going by what they have.
     fn fits(&self, board: &Board, take: &Take) -> bool {
         let is_better = match self.early.contains(&take.id) {
-            true => !board.takes.contains_key(&take.clip),
+            true => {
+                let there = board.takes.get(&take.clip);
+                there.is_none_or(|there| there.by == take.by && there.at < take.at)
+            }
             false => board.wants(take),
         };
         is_better
@@ -911,11 +956,7 @@ impl Guest {
                 }
             }
             if is_in {
-                let is_unsent = |take: &&Take| !self.confirmed.contains(&take.id);
-                let unsent = self.mine.values().filter(is_unsent).count();
-                if self.unsent.replace(unsent) != Some(unsent) {
-                    let _ = self.events.send(Event::Unsent(unsent));
-                }
+                self.tell_unsent();
             }
             let message = line.receive()?;
             match message.and_then(|bytes| Packet::from_bytes(&bytes)) {
@@ -965,7 +1006,15 @@ impl Guest {
                         line.send(Packet::Text(Text::Need { takes }).to_bytes()?)?;
                     }
                     save_board(&self.topic.dir, &board)?;
+                    self.tell_unsent();
                     let _ = self.events.send(Event::State { board, online });
+                }
+                Some(Packet::Text(Text::Refused { take: id })) => {
+                    let is_it = |take: &&Take| take.id == id && !self.confirmed.contains(&id);
+                    let take = self.mine.values().find(is_it).cloned();
+                    if let Some(take) = take.and_then(|take| self.mine.remove(&take.clip)) {
+                        self.put_aside(vec![take]);
+                    }
                 }
                 // Only what was asked for.
                 Some(Packet::Sound(take, wav))
@@ -996,9 +1045,22 @@ impl Guest {
             }
             self.mine.insert(clip, take);
         }
-        let count = aside.len();
-        if count > 0 && put_aside(&self.topic.dir, aside).is_ok() {
+        self.put_aside(aside);
+    }
+
+    fn put_aside(&self, takes: Vec<Take>) {
+        let count = takes.len();
+        if count > 0 && put_aside(&self.topic.dir, takes).is_ok() {
             let _ = self.events.send(Event::Aside(count));
+        }
+    }
+
+    fn tell_unsent(&mut self) {
+        let is_unsent = |take: &&Take| !self.confirmed.contains(&take.id);
+        let count = self.mine.values().filter(is_unsent).count();
+        if self.unsent.replace(count) != Some(count) {
+            let heard = self.heard;
+            let _ = self.events.send(Event::Unsent { count, heard });
         }
     }
 
@@ -1237,7 +1299,7 @@ mod tests {
 
         // He can still choose his own, and then she keeps hers aside.
         ben.dub.board = board;
-        let again = ben.dub.bring_back(his.clip).unwrap();
+        let again = ben.dub.bring_back(his.clip, false).unwrap();
         ben_in.record(again.clone());
         until(&hosting, "brought back", |board, _| {
             board.takes[&his.clip].id == his.id
@@ -1260,9 +1322,11 @@ mod tests {
         let first = ben.say(1, 0.3, 30);
         ben_in.record(first.clone());
         hear(&ben_in, "sending", |event| {
-            matches!(event, Event::Unsent(1))
+            matches!(event, Event::Unsent { count: 1, .. })
         });
-        hear(&ben_in, "sent", |event| matches!(event, Event::Unsent(0)));
+        hear(&ben_in, "sent", |event| {
+            matches!(event, Event::Unsent { count: 0, .. })
+        });
         assert!(ann.has(&first), "said to be there too early");
         // Somebody in a hurry does not lose the last line either.
         let last = ben.say(3, 0.4, 20);
@@ -1280,7 +1344,9 @@ mod tests {
         let mut eve = eve;
         let hers = eve.say(0, 0.2, 1);
         eve_in.record(hers.clone());
-        hear(&eve_in, "sent", |event| matches!(event, Event::Unsent(0)));
+        hear(&eve_in, "sent", |event| {
+            matches!(event, Event::Unsent { count: 0, .. })
+        });
         drop(eve_in);
         ben.dub.board = board;
         let _back = join(ben.topic(), &code);
@@ -1301,7 +1367,9 @@ mod tests {
         }
         until(&hosting, "all there", |board, _| board.takes.len() == 3);
         until(&ben_in, "all there", |board, _| board.takes.len() == 3);
-        hear(&ben_in, "sent", |event| matches!(event, Event::Unsent(0)));
+        hear(&ben_in, "sent", |event| {
+            matches!(event, Event::Unsent { count: 0, .. })
+        });
         // The host's side drops the connection of its first guest.
         hosting.commands.send(Input::Left(1)).unwrap();
         hear(&ben_in, "lost", |event| matches!(event, Event::Lost));
@@ -1309,8 +1377,11 @@ mod tests {
         ben_in.remove(takes[1].clip);
         let b = ben.dub.project.characters[1].id;
         ben_in.claim(b);
-        let meanwhile = ben.say(5, 0.2, 1);
+        let meanwhile = ben.say(5, 0.7, 1);
         ben_in.record(meanwhile.clone());
+        hear(&ben_in, "not said to be sent", |event| {
+            matches!(event, Event::Unsent { count: 1, heard: 4 })
+        });
         let right = |board: &Board, online: &[String]| {
             let lines: Vec<u32> = board.takes.keys().copied().collect();
             online.len() == 2
@@ -1320,6 +1391,49 @@ mod tests {
         until(&hosting, "back", right);
         until(&ben_in, "back for him", right);
         assert!(ann.has(&meanwhile));
+    }
+
+    #[test]
+    fn coming_back_counts_what_was_done_alone() {
+        let (mut ann, mut ben) = (User::new("Ann"), User::new("Ben"));
+        // Recorded when the clock was wrong.
+        let ahead = ann.say(4, 0.7, 1);
+        let there = ann.dub.board.takes.get_mut(&ahead.clip).unwrap();
+        there.at += 7200;
+        let late = there.at;
+        let (hosting, code) = host(&ann);
+        let ben_in = join(ben.topic(), &code);
+        let board = until(&ben_in, "in", |_, online| online.len() == 2);
+        let (first, unwanted) = (ben.say(0, 0.3, 1), ben.say(2, 0.4, 1));
+        ben_in.record(first.clone());
+        ben_in.record(unwanted.clone());
+        ben.dub.board.takes.extend(board.takes);
+        let again = ben.say(4, 0.5, 1);
+        assert!(again.at > late);
+        ben_in.record(again.clone());
+        hear(&ben_in, "all sent", |event| {
+            matches!(event, Event::Unsent { count: 0, heard: 3 })
+        });
+        drop(ben_in);
+        until(&hosting, "he has left", |board, online| {
+            online.len() == 1 && board.takes[&again.clip].id == again.id
+        });
+        hosting.remove(unwanted.clip);
+        // Alone, he does one of them better.
+        let better = ben.say(0, 0.6, 1);
+        let back = join(ben.topic(), &code);
+        hear(&back, "refused", |event| matches!(event, Event::Aside(1)));
+        hear(&back, "all sent", |event| {
+            matches!(event, Event::Unsent { count: 0, .. })
+        });
+        let right = |board: &Board, online: &[String]| {
+            online.len() == 2 && board.takes.len() == 2 && board.takes[&better.clip].id == better.id
+        };
+        until(&hosting, "the better one", right);
+        until(&back, "for him too", right);
+        let aside = crate::dub::read_aside(&ben.dub.dir);
+        assert_eq!(aside.len(), 1);
+        assert_eq!(aside[0].id, unwanted.id);
     }
 
     #[test]
