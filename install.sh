@@ -92,6 +92,39 @@ install_linux() {
     esac
 }
 
+# macOS does not open apps without a certificate from Apple when they were downloaded, but
+# it does open what was built on the same Mac.
+build_macos() {
+    local files="$1" version="$2" source="$WORK/source"
+    echo "Building Trackcast on this Mac. This takes several minutes…"
+    mkdir "$source"
+    fetch -sS -o "$WORK/source.tar.gz" "https://github.com/$REPO/archive/refs/tags/v$version.tar.gz" ||
+        fail "could not download the source code"
+    tar -xzf "$WORK/source.tar.gz" -C "$source" --strip-components 1
+    (cd "$source" && CARGO_TARGET_DIR="$WORK/target" cargo build --release --locked -p trackcast </dev/null) ||
+        fail "Trackcast could not be built. The reason is above."
+
+    # The rest of the app, such as its icon, is the same as in the release.
+    rm -rf "$files/Trackcast.app/Contents/_CodeSignature"
+    cp "$WORK/target/release/trackcast" "$files/Trackcast.app/Contents/MacOS/trackcast"
+    xattr -cr "$files/Trackcast.app"
+    codesign --force --sign - "$files/Trackcast.app" || fail "the app could not be signed"
+}
+
+need_build_tools() {
+    xcode-select -p >/dev/null 2>&1 ||
+        fail "Apple's command line tools are needed. Run this, wait until it is done, and try again: xcode-select --install"
+    # Rust may have been installed without a new terminal since.
+    PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
+    command -v cargo >/dev/null && return 0
+    echo "Trackcast is built on this Mac, which needs Rust."
+    if command -v brew >/dev/null; then
+        offer brew install rust
+        hash -r
+    fi
+    command -v cargo >/dev/null || fail "install Rust from https://rustup.rs, then try again"
+}
+
 install_macos() {
     local files="$1" apps="$HOME/Applications"
     mkdir -p "$apps"
@@ -249,6 +282,7 @@ main() {
     fi
     [[ "$(id -u)" != 0 ]] || fail "run this as yourself, not as root"
     command -v curl >/dev/null || fail "curl is needed"
+    [[ "$OS" != Darwin ]] || need_build_tools
 
     [[ -n "$version" ]] || version="$(newest_version)"
     [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || fail "'$version' is not a version"
@@ -272,7 +306,10 @@ main() {
             install_linux "$WORK/files"
             offer_libraries
             ;;
-        Darwin) install_macos "$WORK/files" ;;
+        Darwin)
+            build_macos "$WORK/files" "$version"
+            install_macos "$WORK/files"
+            ;;
     esac
     offer_ffmpeg
     [[ "$OS" == Linux && -n "$(missing_libraries)" ]] || echo "Trackcast $version is ready."

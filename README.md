@@ -49,6 +49,12 @@ Debian 12. It checks for [FFmpeg](https://ffmpeg.org), which Trackcast uses for 
 and offers to install it. To remove Trackcast, add `-s -- --uninstall` after `bash`, and
 `--purge` to delete your projects too.
 
+On macOS the command builds Trackcast on your Mac, which takes several minutes and needs
+[Rust](https://rustup.rs) and Apple's command line tools (`xcode-select --install`).
+macOS blocks the ready-made app from the release page, because it has no certificate from
+Apple. To open that one anyway, try it once, then choose **Open Anyway** under **System
+Settings → Privacy & Security**.
+
 **Windows 10 and 11.** Run `Trackcast-windows-x64-setup.exe` from the
 [latest release](https://github.com/spuntik1205/trackcast/releases/latest). It brings
 FFmpeg along and needs no administrator rights. The setup is not signed, so Windows

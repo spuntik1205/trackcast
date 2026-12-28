@@ -1,0 +1,41 @@
+name: Installer
+
+# Installs the newest release with install.sh, the way people do.
+on:
+  push:
+    paths: [install.sh, .github/workflows/installer.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Most people do not have the whole of Xcode.
+      - run: sudo xcode-select -s /Library/Developer/CommandLineTools
+      - run: bash < install.sh
+      - name: Start the app
+        run: |
+          app="$HOME/Applications/Trackcast.app"
+          codesign --verify --strict --verbose=2 "$app"
+          file "$app/Contents/MacOS/trackcast"
+          xattr -lr "$app"
+          sw_vers
+          spctl --status || true
+          open "$app"
+          sleep 15
+          pgrep -fl Trackcast.app/Contents/MacOS/trackcast
+      - run: bash -s -- --uninstall < install.sh
+      - run: test ! -e "$HOME/Applications/Trackcast.app"
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash < install.sh
+      - run: test -x "$HOME/.local/bin/trackcast"
+      - run: bash -s -- --uninstall < install.sh
+      - run: test ! -e "$HOME/.local/bin/trackcast"
