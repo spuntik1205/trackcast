@@ -17,8 +17,8 @@
 - **Home**: your projects and dubbings
 - **Editor**: turn a video into a dub pack
 - **Studio**: choose a character, record its lines over the film, and export the
-  dubbed video. Friends with the same pack can join you live: one of you is the
-  server, and there is nothing in between.
+  dubbed video. Friends with the same pack can join you live by typing in a short
+  code. There is nothing to set up, and no port to open.
 - **Settings**: profile, language (English or Czech), a black, white or
   custom color theme, sound, preview, keyboard shortcuts, export and more
 

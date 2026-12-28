@@ -8,8 +8,8 @@ use crate::{
     store::store,
     theme::{MONO, character_color, mix, scheme},
     ui::{
-        Button, IconButton, Kind, Toggle, avatar, chip, dialog, empty_state, field, heading, icon,
-        input, name_plate, panel, progress_bar, title,
+        Button, IconButton, Kind, avatar, chip, dialog, empty_state, field, heading, icon, input,
+        name_plate, panel, progress_bar, title,
     },
 };
 use gpui_kit::{prelude::*, *};
@@ -18,7 +18,6 @@ use trackcast_core::{
     Clip,
     dub::Person,
     i18n::{self, t, tf},
-    session::{PORT, Reach},
     subtitles::format_time,
 };
 
@@ -30,7 +29,7 @@ impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.language.replace(i18n::language()) != Some(i18n::language()) {
             self.code.update(cx, |input, cx| {
-                input.set_placeholder(t("Paste the invitation here"), window, cx)
+                input.set_placeholder(t("Such as K7P-4XQ-92T"), window, cx)
             });
         }
         if std::mem::take(&mut self.refocus) && self.dialog.is_none() && self.job.is_none() {
@@ -136,7 +135,7 @@ impl Studio {
                         .child(step(
                             "group",
                             t("Dub together"),
-                            t("One of you is the server and the others connect straight to them. Nothing passes through anyone else."),
+                            t("One of you starts a session and gets a short code. The others type it in, and you are connected."),
                         )),
                 ),
         )
@@ -904,18 +903,6 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let s = scheme(cx);
-        let this = cx.weak_entity();
-        let internet = Toggle::new(
-            "internet",
-            t("Let friends in from the internet"),
-            self.internet,
-            move |on, _, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.internet = on;
-                    cx.notify();
-                });
-            },
-        );
         let part = |heading_text: &'static str, body: &'static str| {
             div()
                 .flex()
@@ -929,30 +916,7 @@ impl Studio {
         };
         let host = part(
             t("Host a session"),
-            t("Your computer becomes the server. Friends connect straight to you, and nothing passes through anyone else."),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_color(s.text)
-                                .child(t("Let friends in from the internet")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(s.text_muted)
-                                .child(t("Asks your router to pass them on to this computer until the session ends")),
-                        ),
-                )
-                .child(internet),
+            t("You get a short code for your friends. Nothing has to be set up."),
         )
         .child(
             div().pt(px(4.)).flex().child(
@@ -965,14 +929,14 @@ impl Studio {
         let is_empty = self.code.read(cx).value().trim().is_empty();
         let join = part(
             t("Join a session"),
-            t("Connect to a friend who is hosting. You need the same pack file they have."),
+            t("Type in the code of a friend. You need the same pack file they have."),
         )
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(field(t("Invitation"), focused, input(&self.code), cx).flex_1())
+                .child(field(t("Session code"), focused, input(&self.code), cx).flex_1())
                 .child(
                     Button::new("join", t("Join"), Kind::Accent)
                         .disabled(is_empty)
@@ -1042,56 +1006,33 @@ impl Studio {
                 )
                 .when(is_me, |this| this.child(chip(t("You"), false, cx)))
         });
-        let invite = live.invite.clone().map(|(code, reach)| {
-            let hint = match reach {
-                Reach::Asking => t("Asking your router to let friends in…").to_string(),
-                Reach::Internet => t("Friends can join from anywhere with this invitation.").to_string(),
-                Reach::Nearby if self.internet => tf(
-                    "Your router did not open the way, so only friends in the same network or VPN can join. For others, forward TCP port {} to this computer.",
-                    &[&PORT],
-                ),
-                Reach::Nearby => t("Friends in the same network or VPN can join with this invitation.").to_string(),
-            };
+        let code = live.session.code.to_string();
+        let code = live.session.is_host.then(|| {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.))
-                .p(px(14.))
+                .items_center()
+                .gap(px(10.))
+                .p(px(18.))
                 .rounded(px(12.))
                 .bg(s.control)
-                .child(heading(t("Invitation")).text_color(s.text))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(MONO)
-                                .text_size(px(12.))
-                                .text_color(s.text)
-                                .child(code.clone()),
-                        )
-                        .when(reach != Reach::Asking, |this| {
-                            this.child(copy_button("copy-invite", code, Kind::Accent))
-                        }),
-                )
-                .child(div().text_size(px(12.)).text_color(s.text_muted).child(hint))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(s.text_muted)
-                        .child(t("It contains the address of this computer, so only give it to friends.")),
-                )
+                .child(t("Tell your friends this code"))
+                .child(title(code.clone(), 38.).text_color(s.text))
+                .child(copy_button("copy-code", code, Kind::Accent))
+                .child(div().text_size(px(12.)).text_color(s.text_muted).child(
+                    match live.is_findable {
+                        true => {
+                            t("They can join from anywhere, for as long as the session is open.")
+                        }
+                        false => t("Connecting to the internet…"),
+                    },
+                ))
         });
         div()
             .flex()
             .flex_col()
             .gap(px(12.))
-            .children(invite)
+            .children(code)
             .child(
                 div()
                     .id("people")

@@ -7,25 +7,17 @@ use crate::{
     Project,
     dub::{Board, Person, Take, read_take, receive_take, save_board, take_path},
     i18n::t,
+    net::{self, Line, Network},
     project::now,
     sound::MAX_TAKE_SECONDS,
 };
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rustls::{
-    ClientConfig, ClientConnection, ConnectionCommon, DigitallySignedStruct, ServerConfig,
-    ServerConnection, SideData, SignatureScheme, StreamOwned,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{CryptoProvider, ring, verify_tls12_signature, verify_tls13_signature},
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
-};
+use iroh::{Endpoint, EndpointId, SecretKey, Watcher as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{ErrorKind, Read, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
-    ops::{Deref, DerefMut},
     path::PathBuf,
     sync::{
         Arc,
@@ -35,21 +27,13 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tungstenite::{Message, WebSocket, protocol::WebSocketConfig};
 
-pub const VERSION: u32 = 1;
-/// Tried first, so that a port forwarded by hand goes on working.
-pub const PORT: u16 = 47_110;
-const INVITE: &str = "trackcast1-";
+pub const VERSION: u32 = 2;
 const MAX_GUESTS: usize = 32;
-const MAX_ADDRESSES: usize = 12;
 /// 16 bits at 192 kHz, and some room for the header.
 const MAX_MESSAGE: usize = (MAX_TAKE_SECONDS as usize * 192_000 * 2) + (1 << 16);
-/// Before somebody has shown the invitation's secret.
+/// Before somebody has shown that they know the code.
 const MAX_GREETING: usize = 1 << 18;
-const POLL: Duration = Duration::from_millis(15);
-const PING: Duration = Duration::from_secs(8);
-const SILENCE: Duration = Duration::from_secs(30);
 
 /// Why the host did not let somebody in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +53,7 @@ impl Reason {
             Reason::DifferentPack => {
                 t("The host has a different pack file. Ask them for theirs and open it first.")
             }
-            Reason::WrongCode => t("This invitation is no longer valid. Ask for a new one."),
+            Reason::WrongCode => t("This code is not valid any more. Ask for the new one."),
             Reason::Version => t("The host has another version of Trackcast."),
             Reason::Full => t("The session is full."),
             Reason::Other => t("The host did not let you in."),
@@ -122,25 +106,31 @@ enum Packet {
 }
 
 impl Packet {
-    fn to_message(&self) -> Result<Message> {
+    /// The first byte tells what follows.
+    fn to_bytes(&self) -> Result<Vec<u8>> {
         Ok(match self {
-            Packet::Text(text) => Message::text(serde_json::to_string(text)?),
+            Packet::Text(text) => {
+                let mut bytes = vec![0];
+                serde_json::to_writer(&mut bytes, text)?;
+                bytes
+            }
             Packet::Sound(take, wav) => {
                 let header = serde_json::to_vec(take)?;
-                let mut bytes = Vec::with_capacity(4 + header.len() + wav.len());
+                let mut bytes = Vec::with_capacity(5 + header.len() + wav.len());
+                bytes.push(1);
                 bytes.extend((header.len() as u32).to_le_bytes());
                 bytes.extend(header);
                 bytes.extend(wav.iter());
-                Message::binary(bytes)
+                bytes
             }
         })
     }
 
     /// `None` for what this version does not know.
-    fn from_message(message: &Message) -> Option<Self> {
-        match message {
-            Message::Text(text) => serde_json::from_str(text).ok().map(Packet::Text),
-            Message::Binary(bytes) => {
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes.split_first()? {
+            (0, text) => serde_json::from_slice(text).ok().map(Packet::Text),
+            (1, bytes) => {
                 let (length, rest) = bytes.split_first_chunk::<4>()?;
                 let length = u32::from_le_bytes(*length) as usize;
                 let header = rest.get(..length.min(4096))?;
@@ -152,88 +142,64 @@ impl Packet {
     }
 }
 
-/// How to reach a host, and how to know that it is them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Invite {
-    secret: [u8; 16],
-    /// SHA-256 of the host's certificate.
-    fingerprint: [u8; 32],
-    addresses: Vec<SocketAddr>,
-}
+/// The short code that friends type in. The host's key is made from it, so whoever knows
+/// the code can find the host, and nobody else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Code([u8; Code::LENGTH]);
 
-impl Invite {
-    pub fn code(&self) -> String {
-        let mut bytes = Vec::new();
-        bytes.extend(self.secret);
-        bytes.extend(self.fingerprint);
-        for address in &self.addresses {
-            match address.ip() {
-                IpAddr::V4(ip) => {
-                    bytes.push(4);
-                    bytes.extend(ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    bytes.push(6);
-                    bytes.extend(ip.octets());
-                }
-            }
-            bytes.extend(address.port().to_be_bytes());
-        }
-        format!("{INVITE}{}", URL_SAFE_NO_PAD.encode(bytes))
+impl Code {
+    const LENGTH: usize = 9;
+    /// Without letters that look like a digit or like each other.
+    const LETTERS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+    fn new() -> Result<Self> {
+        let mut random = [0; Self::LENGTH];
+        getrandom::fill(&mut random).map_err(|error| anyhow!("{error}"))?;
+        Ok(Self(random.map(|byte| Self::LETTERS[byte as usize % 32])))
     }
 
-    /// Finds the code in whatever was pasted.
+    /// Takes it however it was typed or pasted.
     pub fn parse(text: &str) -> Result<Self> {
-        let wrong = || {
-            anyhow!(t(
-                "This is not an invitation. Ask the host to copy it again."
-            ))
-        };
-        let start = text.find(INVITE).ok_or_else(wrong)? + INVITE.len();
-        let is_code = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-        let code: String = text[start..].chars().take_while(is_code).collect();
-        let bytes = URL_SAFE_NO_PAD.decode(code).map_err(|_| wrong())?;
-        let mut rest = bytes.as_slice();
-        let mut take = |count: usize| {
-            let (part, after) = rest
-                .split_at_checked(count)
-                .filter(|(p, _)| p.len() == count)?;
-            rest = after;
-            Some(part)
-        };
-        let secret = take(16).ok_or_else(wrong)?.try_into()?;
-        let fingerprint = take(32).ok_or_else(wrong)?.try_into()?;
-        let mut addresses = Vec::new();
-        while let Some(kind) = take(1) {
-            let ip = match kind[0] {
-                4 => IpAddr::from(<[u8; 4]>::try_from(take(4).ok_or_else(wrong)?)?),
-                6 => IpAddr::from(<[u8; 16]>::try_from(take(16).ok_or_else(wrong)?)?),
-                _ => return Err(wrong()),
-            };
-            let port = take(2).ok_or_else(wrong)?;
-            addresses.push(SocketAddr::new(ip, u16::from_be_bytes([port[0], port[1]])));
+        let letters = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && !"-–—_.".contains(*c));
+        let letters = letters.map(|c| match c.to_ascii_uppercase() {
+            'O' => b'0',
+            'I' | 'L' => b'1',
+            c => u8::try_from(c).unwrap_or(b'?'),
+        });
+        let letters: Vec<u8> = letters.collect();
+        let is_known = letters.iter().all(|c| Self::LETTERS.contains(c));
+        match letters.try_into() {
+            Ok(code) if is_known => Ok(Self(code)),
+            _ => bail!(t("A session code looks like K7P-4XQ-92T.")),
         }
-        ensure!(
-            (1..=MAX_ADDRESSES).contains(&addresses.len()),
-            t("This is not an invitation. Ask the host to copy it again.")
-        );
-        Ok(Self {
-            secret,
-            fingerprint,
-            addresses,
-        })
+    }
+
+    /// Takes a moment on purpose: trying out all codes would take ages.
+    fn keys(&self) -> Keys {
+        let mut keys = [0; 64];
+        let salt = b"trackcast session 2";
+        pbkdf2::pbkdf2_hmac::<Sha256>(&self.0, salt, 600_000, &mut keys);
+        let (host, secret) = keys.split_first_chunk::<32>().expect("it is longer");
+        Keys {
+            host: SecretKey::from_bytes(host),
+            secret: URL_SAFE_NO_PAD.encode(secret),
+        }
     }
 }
 
-/// Whether friends outside of the host's own network can get in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reach {
-    /// The router is being asked.
-    Asking,
-    /// The router lets them through.
-    Internet,
-    /// Only the same network or a VPN, unless a port is forwarded by hand.
-    Nearby,
+impl std::fmt::Display for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let parts: Vec<_> = self.0.chunks(3).map(String::from_utf8_lossy).collect();
+        write!(f, "{}", parts.join("-"))
+    }
+}
+
+struct Keys {
+    host: SecretKey,
+    /// Shows that a guest knows the code, and not only where the host is.
+    secret: String,
 }
 
 #[derive(Clone, Debug)]
@@ -242,8 +208,8 @@ pub enum Event {
     State { board: Board, online: Vec<String> },
     /// The sound of a recording has arrived.
     Sound,
-    /// How to get in, for the host to pass on.
-    Invite { code: String, reach: Reach },
+    /// Whether friends can find this session, for the host.
+    Findable(bool),
     /// The connection is gone, and being made again.
     Lost,
     /// It is over, with a reason unless it was meant to end.
@@ -261,6 +227,7 @@ enum Command {
 /// A running session. Dropping it leaves, and for the host that ends it for all.
 pub struct Session {
     pub is_host: bool,
+    pub code: Code,
     commands: Sender<Input>,
     pub events: Receiver<Event>,
     stop: Arc<AtomicBool>,
@@ -289,12 +256,6 @@ pub fn new_key() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(key))
 }
 
-pub struct HostOptions {
-    /// Asks the router to let friends in from the internet.
-    pub internet: bool,
-    pub port: u16,
-}
-
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.commands.send(Input::Mine(Command::Leave));
@@ -321,50 +282,28 @@ impl Session {
         let _ = self.commands.send(Input::Mine(Command::Remove(clip)));
     }
 
-    pub fn host(topic: Topic, options: HostOptions) -> Result<Self> {
-        let listener = listen(options.port)
-            .or_else(|_| listen(0))
-            .context(t("The session could not be opened on this computer"))?;
-        listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
-
-        let certificate = rcgen::generate_simple_self_signed(vec!["trackcast".to_string()])?;
-        let der = certificate.cert.der().clone();
-        let key = PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
-        let mut secret = [0; 16];
-        getrandom::fill(&mut secret).map_err(|error| anyhow!("{error}"))?;
-        let invite = Invite {
-            secret,
-            fingerprint: Sha256::digest(&der).into(),
-            addresses: own_addresses(port),
-        };
-        let tls = ServerConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(vec![der], PrivateKeyDer::from(key))?;
+    pub fn host(topic: Topic, network: Network) -> Result<Self> {
+        let code = Code::new()?;
+        let keys = code.keys();
+        let endpoint = net::open(network, Some(keys.host))?;
 
         let (commands, inputs) = channel();
         let (sender, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let reach = match options.internet {
-            true => Reach::Asking,
-            false => Reach::Nearby,
-        };
-        let code = invite.code();
-        let _ = sender.send(Event::Invite { code, reach });
-        if options.internet {
-            let (stop, sender, invite) = (stop.clone(), sender.clone(), invite.clone());
-            thread::spawn(move || open_router(invite, port, &sender, &stop));
-        }
+        net::spawn(tell_whether_findable(
+            endpoint.clone(),
+            network,
+            sender.clone(),
+        ));
         let gate = Gate {
-            tls: Arc::new(tls),
-            secret: invite.secret,
+            endpoint,
+            secret: keys.secret,
             sha256: topic.sha256.clone(),
             hub: commands.clone(),
             stop: stop.clone(),
             guests: Arc::new(AtomicU64::new(0)),
         };
-        thread::spawn(move || gate.run(listener));
+        thread::spawn(move || gate.run());
         let hub = Hub {
             online: vec![topic.me.id.clone()],
             topic,
@@ -378,24 +317,26 @@ impl Session {
         });
         Ok(Self {
             is_host: true,
+            code,
             commands,
             events,
             stop,
         })
     }
 
-    pub fn join(topic: Topic, invite: Invite) -> Self {
+    pub fn join(topic: Topic, code: Code, network: Network) -> Self {
         let (commands, inputs) = channel();
         let (sender, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
+        let (stopped, asked) = (stop.clone(), code.clone());
         thread::spawn(move || {
             let mut guest = Guest::new(topic, sender);
-            let reason = guest.run(&invite, &inputs, &stopped);
+            let reason = guest.run(&asked.keys(), network, &inputs, &stopped);
             let _ = guest.events.send(Event::Ended(reason));
         });
         Self {
             is_host: false,
+            code,
             commands,
             events,
             stop,
@@ -403,230 +344,20 @@ impl Session {
     }
 }
 
-/// Takes connections over IPv4 and IPv6.
-fn listen(port: u16) -> Result<TcpListener> {
-    use socket2::{Domain, Socket, Type};
-    let open = |domain, address: SocketAddr| -> Result<TcpListener> {
-        let socket = Socket::new(domain, Type::STREAM, None)?;
-        if domain == Domain::IPV6 {
-            // Windows would leave IPv4 out.
-            socket.set_only_v6(false)?;
+async fn tell_whether_findable(endpoint: Endpoint, network: Network, events: Sender<Event>) {
+    let mut relays = endpoint.home_relay_status();
+    let mut told = None;
+    loop {
+        let is_connected = relays.get().iter().any(|relay| relay.is_connected());
+        let findable = is_connected || network == Network::Inside;
+        if told.replace(findable) != Some(findable)
+            && events.send(Event::Findable(findable)).is_err()
+        {
+            return;
         }
-        // On Windows this would let two programs have the same port.
-        #[cfg(unix)]
-        socket.set_reuse_address(true)?;
-        socket.bind(&address.into())?;
-        socket.listen(32)?;
-        Ok(socket.into())
-    };
-    open(Domain::IPV6, (Ipv6Addr::UNSPECIFIED, port).into())
-        .or_else(|_| open(Domain::IPV4, (Ipv4Addr::UNSPECIFIED, port).into()))
-}
-
-/// Where this computer can be reached: its own network, VPNs, and IPv6.
-fn own_addresses(port: u16) -> Vec<SocketAddr> {
-    let mut addresses: Vec<IpAddr> = if_addrs::get_if_addrs()
-        .into_iter()
-        .flatten()
-        .map(|interface| interface.ip())
-        .filter(|ip| match ip {
-            IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local(),
-            // Global ones and private networks. Link-local ones mean nothing elsewhere.
-            IpAddr::V6(ip) => {
-                matches!(ip.segments()[0] >> 12, 2 | 3 | 0xf) && !ip.is_unicast_link_local()
-            }
-        })
-        .collect();
-    addresses.sort_by_key(|ip| ip.is_ipv6());
-    addresses.truncate(MAX_ADDRESSES - 2);
-    addresses.push(Ipv4Addr::LOCALHOST.into());
-    let addresses = addresses.into_iter();
-    addresses.map(|ip| SocketAddr::new(ip, port)).collect()
-}
-
-/// Asks the router to pass the port on, and takes that back in the end.
-fn open_router(mut invite: Invite, port: u16, events: &Sender<Event>, stop: &AtomicBool) {
-    const LEASE: Duration = Duration::from_secs(2 * 3600);
-    let ask = || -> Result<_> {
-        let options = igd_next::SearchOptions {
-            timeout: Some(Duration::from_secs(4)),
-            ..Default::default()
-        };
-        let gateway = igd_next::search_gateway(options)?;
-        // The address that this computer has towards the router.
-        let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        probe.connect(gateway.addr)?;
-        let local = SocketAddr::new(probe.local_addr()?.ip(), port);
-        let outside = gateway.get_external_ip()?;
-        let is_public = match outside {
-            // The provider may have a router of its own in front.
-            IpAddr::V4(ip) => {
-                let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
-                !ip.is_private() && !shared && !ip.is_unspecified()
-            }
-            IpAddr::V6(_) => true,
-        };
-        ensure!(is_public, "the router has no public address");
-        let lease = LEASE.as_secs() as u32;
-        let protocol = igd_next::PortMappingProtocol::TCP;
-        gateway.add_port(protocol, port, local, lease, "Trackcast")?;
-        Ok((gateway, local, SocketAddr::new(outside, port)))
-    };
-    match ask() {
-        Ok((gateway, local, outside)) => {
-            let protocol = igd_next::PortMappingProtocol::TCP;
-            invite.addresses.insert(0, outside);
-            let (code, reach) = (invite.code(), Reach::Internet);
-            let _ = events.send(Event::Invite { code, reach });
-            let mut renewed = Instant::now();
-            while !stop.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(200));
-                if renewed.elapsed() > LEASE / 2 {
-                    let lease = LEASE.as_secs() as u32;
-                    let _ = gateway.add_port(protocol, port, local, lease, "Trackcast");
-                    renewed = Instant::now();
-                }
-            }
-            let _ = gateway.remove_port(protocol, port);
+        if relays.updated().await.is_err() {
+            return;
         }
-        Err(error) => {
-            eprintln!("The router did not open the port: {error:#}");
-            let (code, reach) = (invite.code(), Reach::Nearby);
-            let _ = events.send(Event::Invite { code, reach });
-        }
-    }
-}
-
-// Connections
-
-/// The same cryptography on every platform. It needs no extra build tools.
-#[allow(deprecated)]
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(ring::default_provider())
-}
-
-/// A connection that takes everything it is given at once, and sends it from another thread.
-/// Otherwise two that send a recording at the same time would wait for each other.
-struct Pipe {
-    socket: TcpStream,
-    outgoing: Sender<Vec<u8>>,
-    heard: Arc<AtomicU64>,
-    started: Instant,
-}
-
-impl Pipe {
-    fn new(socket: TcpStream) -> Result<Self> {
-        // Some systems hand on that the listener does not wait.
-        socket.set_nonblocking(false)?;
-        socket.set_nodelay(true)?;
-        socket.set_read_timeout(Some(Duration::from_secs(8)))?;
-        socket.set_write_timeout(Some(SILENCE))?;
-        let (outgoing, chunks) = channel::<Vec<u8>>();
-        let mut writer = socket.try_clone()?;
-        thread::spawn(move || {
-            for chunk in chunks {
-                if writer.write_all(&chunk).is_err() {
-                    let _ = writer.shutdown(Shutdown::Both);
-                    return;
-                }
-            }
-            let _ = writer.shutdown(Shutdown::Write);
-        });
-        Ok(Self {
-            socket,
-            outgoing,
-            heard: Arc::default(),
-            started: Instant::now(),
-        })
-    }
-
-    fn silence(&self) -> Duration {
-        let heard = Duration::from_millis(self.heard.load(Ordering::Relaxed));
-        self.started.elapsed().saturating_sub(heard)
-    }
-}
-
-impl Read for Pipe {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.socket.read(buffer)?;
-        let now = self.started.elapsed().as_millis() as u64;
-        self.heard.store(now, Ordering::Relaxed);
-        Ok(read)
-    }
-}
-
-impl Write for Pipe {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let sent = self.outgoing.send(bytes.to_vec());
-        sent.map_err(|_| std::io::Error::from(ErrorKind::BrokenPipe))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// One end of a WebSocket.
-struct Line<C> {
-    socket: WebSocket<StreamOwned<C, Pipe>>,
-    pinged: Instant,
-}
-
-fn limits(message: usize) -> WebSocketConfig {
-    WebSocketConfig::default()
-        .max_message_size(Some(message))
-        .max_frame_size(Some(message))
-}
-
-fn is_waiting(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-    )
-}
-
-impl<C, D> Line<C>
-where
-    C: DerefMut + Deref<Target = ConnectionCommon<D>>,
-    D: SideData,
-{
-    fn new(socket: WebSocket<StreamOwned<C, Pipe>>) -> Self {
-        Self {
-            socket,
-            pinged: Instant::now(),
-        }
-    }
-
-    /// From now on, only looks whether something has arrived.
-    fn hurry(&mut self) -> Result<()> {
-        let pipe = &self.socket.get_ref().sock;
-        Ok(pipe.socket.set_read_timeout(Some(POLL))?)
-    }
-
-    fn send(&mut self, packet: &Packet) -> Result<()> {
-        Ok(self.socket.send(packet.to_message()?)?)
-    }
-
-    /// The next packet, or `None` if there is none at the moment.
-    fn receive(&mut self) -> Result<Option<Packet>> {
-        if self.pinged.elapsed() > PING {
-            self.pinged = Instant::now();
-            self.socket.send(Message::Ping(Default::default()))?;
-        }
-        let silence = self.socket.get_ref().sock.silence();
-        ensure!(silence < SILENCE, t("The connection to the host was lost."));
-        match self.socket.read() {
-            Ok(Message::Close(_)) => bail!(t("The connection to the host was lost.")),
-            Ok(message) => Ok(Packet::from_message(&message)),
-            Err(tungstenite::Error::Io(error)) if is_waiting(&error) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn close(&mut self) {
-        let _ = self.socket.close(None);
-        let _ = self.socket.flush();
     }
 }
 
@@ -640,11 +371,11 @@ enum Input {
     Left(u64),
 }
 
-/// Lets in who has the invitation and the same pack.
+/// Lets in who has the code and the same pack.
 #[derive(Clone)]
 struct Gate {
-    tls: Arc<ServerConfig>,
-    secret: [u8; 16],
+    endpoint: Endpoint,
+    secret: String,
     sha256: String,
     hub: Sender<Input>,
     stop: Arc<AtomicBool>,
@@ -653,48 +384,59 @@ struct Gate {
 }
 
 impl Gate {
-    fn run(self, listener: TcpListener) {
+    fn run(self) {
         let mut next = 1;
-        while !self.stop.load(Ordering::Relaxed) {
-            let Ok((stream, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(50));
-                continue;
+        loop {
+            let pause = Duration::from_millis(100);
+            let incoming =
+                net::wait(async { tokio::time::timeout(pause, self.endpoint.accept()).await });
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let incoming = match incoming {
+                Ok(Some(incoming)) => incoming,
+                Ok(None) => break,
+                Err(_) => continue,
             };
-            let (gate, id) = (self.clone(), next);
-            next += 1;
             // A few more than may get in, so that they can be told.
-            if gate.guests.fetch_add(1, Ordering::Relaxed) as usize >= MAX_GUESTS + 8 {
-                gate.guests.fetch_sub(1, Ordering::Relaxed);
+            if self.guests.load(Ordering::Relaxed) as usize >= MAX_GUESTS + 8 {
+                incoming.refuse();
                 continue;
             }
+            self.guests.fetch_add(1, Ordering::Relaxed);
+            let (gate, id) = (self.clone(), next);
+            next += 1;
             thread::spawn(move || {
-                if let Err(error) = gate.serve(stream, id) {
-                    eprintln!("A connection ended: {error:#}");
+                if let Some(line) = net::wait(Line::accept(incoming, MAX_GREETING)) {
+                    // Somebody leaving is nothing to report.
+                    let _ = gate.serve(line, id);
                 }
                 let _ = gate.hub.send(Input::Left(id));
                 gate.guests.fetch_sub(1, Ordering::Relaxed);
             });
         }
+        // Lets everyone hear that it is over.
+        let end = Instant::now() + Duration::from_secs(4);
+        while self.guests.load(Ordering::Relaxed) > 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        net::wait(self.endpoint.close());
     }
 
-    fn serve(&self, stream: TcpStream, id: u64) -> Result<()> {
-        let connection = ServerConnection::new(self.tls.clone())?;
-        let stream = StreamOwned::new(connection, Pipe::new(stream)?);
-        let socket = tungstenite::accept_with_config(stream, Some(limits(MAX_GREETING)))
-            .map_err(|_| anyhow!("no handshake"))?;
-        let mut line = Line::new(socket);
+    fn serve(&self, mut line: Line, id: u64) -> Result<()> {
+        let greeting = line.receive_within(Duration::from_secs(8))?;
         let Some(Packet::Text(Text::Hello {
             version,
             secret,
             sha256,
             key,
             mut person,
-        })) = line.receive()?
+        })) = Packet::from_bytes(&greeting)
         else {
             bail!("no greeting");
         };
         // Comparing the digests says nothing about how much of a guess was right.
-        let known = Sha256::digest(URL_SAFE_NO_PAD.encode(self.secret));
+        let known = Sha256::digest(&self.secret);
         let reason = if Sha256::digest(secret) != known {
             Some(Reason::WrongCode)
         } else if version != VERSION {
@@ -708,20 +450,19 @@ impl Gate {
         };
         person.id = id_for(&key);
         let person = person.cleaned();
-        if let Some(reason) = reason.or(person.is_none().then_some(Reason::Other)) {
-            line.send(&Packet::Text(Text::Rejected { reason }))?;
+        let (None, Some(person)) = (reason, person) else {
+            let reason = reason.unwrap_or(Reason::Other);
+            line.send(Packet::Text(Text::Rejected { reason }).to_bytes()?)?;
             line.close();
             return Ok(());
-        }
-        line.socket
-            .set_config(|config| *config = limits(MAX_MESSAGE));
-        line.hurry()?;
+        };
+        line.set_limit(MAX_MESSAGE);
         let (sender, outgoing) = channel();
-        self.hub.send(Input::Joined(id, person.unwrap(), sender))?;
+        self.hub.send(Input::Joined(id, person, sender))?;
         loop {
             loop {
                 match outgoing.try_recv() {
-                    Ok(packet) => line.send(&packet)?,
+                    Ok(packet) => line.send(packet.to_bytes()?)?,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         line.close();
@@ -729,7 +470,8 @@ impl Gate {
                     }
                 }
             }
-            if let Some(packet) = line.receive()? {
+            let message = line.receive()?;
+            if let Some(packet) = message.and_then(|bytes| Packet::from_bytes(&bytes)) {
                 self.hub.send(Input::From(id, packet))?;
             }
         }
@@ -871,97 +613,6 @@ impl Hub {
 
 // The guest
 
-/// Accepts exactly the certificate that the invitation names.
-#[derive(Debug)]
-struct Pinned {
-    fingerprint: [u8; 32],
-    provider: Arc<CryptoProvider>,
-}
-
-impl ServerCertVerifier for Pinned {
-    fn verify_server_cert(
-        &self,
-        certificate: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        if Sha256::digest(certificate).as_slice() == self.fingerprint {
-            return Ok(ServerCertVerified::assertion());
-        }
-        Err(rustls::Error::General(
-            "not the host of the invitation".into(),
-        ))
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        certificate: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.provider.signature_verification_algorithms;
-        verify_tls12_signature(message, certificate, signature, algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        certificate: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.provider.signature_verification_algorithms;
-        verify_tls13_signature(message, certificate, signature, algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-type Secure = ClientConnection;
-
-/// Tries all addresses of the host at once and takes the first that works.
-fn connect(invite: &Invite) -> Result<Line<Secure>> {
-    let provider = provider();
-    let tls = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned {
-            fingerprint: invite.fingerprint,
-            provider,
-        }))
-        .with_no_client_auth();
-    let tls = Arc::new(tls);
-    let (sender, lines) = channel();
-    for address in invite.addresses.clone() {
-        let (tls, sender) = (tls.clone(), sender.clone());
-        thread::spawn(move || {
-            let attempt = || -> Result<_> {
-                let stream = TcpStream::connect_timeout(&address, Duration::from_secs(6))?;
-                let name = ServerName::try_from("trackcast")?;
-                let stream =
-                    StreamOwned::new(ClientConnection::new(tls, name)?, Pipe::new(stream)?);
-                let limits = Some(limits(MAX_MESSAGE));
-                let (socket, _) =
-                    tungstenite::client::client_with_config("ws://trackcast/", stream, limits)
-                        .map_err(|error| anyhow!("{error}"))?;
-                Ok(Line::new(socket))
-            };
-            if let Ok(line) = attempt() {
-                let _ = sender.send(line);
-            }
-        });
-    }
-    drop(sender);
-    lines.recv().map_err(|_| {
-        anyhow!(t("The host could not be reached. They have to be in a session, and reachable from your network."))
-    })
-}
-
 struct Guest {
     topic: Topic,
     events: Sender<Event>,
@@ -1002,17 +653,36 @@ impl Guest {
 
     fn run(
         &mut self,
-        invite: &Invite,
+        keys: &Keys,
+        network: Network,
+        inputs: &Receiver<Input>,
+        stop: &AtomicBool,
+    ) -> Option<String> {
+        let endpoint = match net::open(network, None) {
+            Ok(endpoint) => endpoint,
+            Err(error) => return Some(crate::i18n::describe(&error)),
+        };
+        let reason = self.keep_in(&endpoint, keys, inputs, stop);
+        net::wait(endpoint.close());
+        reason
+    }
+
+    /// Joins, and joins again whenever the connection is lost.
+    fn keep_in(
+        &mut self,
+        endpoint: &Endpoint,
+        keys: &Keys,
         inputs: &Receiver<Input>,
         stop: &AtomicBool,
     ) -> Option<String> {
         const TRIES: usize = 20;
+        let host: EndpointId = keys.host.public();
         let mut tries = 0;
         loop {
             let started = Instant::now();
-            let error = match connect(invite)
+            let error = match Line::connect(endpoint, host, MAX_MESSAGE, stop)
                 .map_err(End::Lost)
-                .and_then(|line| self.stay(line, invite, inputs))
+                .and_then(|line| self.stay(line, &keys.secret, inputs))
             {
                 Ok(()) => return None,
                 Err(End::Over(reason)) => return reason,
@@ -1025,7 +695,7 @@ impl Guest {
             if !self.was_in {
                 return Some(crate::i18n::describe(&error));
             }
-            if started.elapsed() > SILENCE {
+            if started.elapsed() > Duration::from_secs(30) {
                 tries = 0;
             }
             tries += 1;
@@ -1056,20 +726,17 @@ impl Guest {
         }
     }
 
-    fn stay(
-        &mut self,
-        mut line: Line<Secure>,
-        invite: &Invite,
-        inputs: &Receiver<Input>,
-    ) -> Result<(), End> {
-        line.send(&Packet::Text(Text::Hello {
-            version: VERSION,
-            secret: URL_SAFE_NO_PAD.encode(invite.secret),
-            sha256: self.topic.sha256.clone(),
-            key: self.topic.key.clone(),
-            person: self.topic.me.clone(),
-        }))?;
-        line.hurry()?;
+    fn stay(&mut self, mut line: Line, secret: &str, inputs: &Receiver<Input>) -> Result<(), End> {
+        line.send(
+            Packet::Text(Text::Hello {
+                version: VERSION,
+                secret: secret.to_string(),
+                sha256: self.topic.sha256.clone(),
+                key: self.topic.key.clone(),
+                person: self.topic.me.clone(),
+            })
+            .to_bytes()?,
+        )?;
         self.asked.clear();
         let mut is_in = false;
         loop {
@@ -1087,11 +754,12 @@ impl Guest {
                         Command::Record(take) => self.sound(take)?,
                         Command::Leave => continue,
                     };
-                    line.send(&packet)?;
+                    line.send(packet.to_bytes()?)?;
                 }
                 _ => {}
             }
-            match line.receive()? {
+            let message = line.receive()?;
+            match message.and_then(|bytes| Packet::from_bytes(&bytes)) {
                 Some(Packet::Text(Text::Rejected { reason })) => {
                     return Err(End::Over(Some(reason.text().to_string())));
                 }
@@ -1109,7 +777,7 @@ impl Guest {
                             let may =
                                 board.may_record(&self.topic.project, take.clip, &self.topic.me.id);
                             if may && board.wants(&take) {
-                                line.send(&self.sound(take)?)?;
+                                line.send(self.sound(take)?.to_bytes()?)?;
                             }
                         }
                     }
@@ -1122,7 +790,7 @@ impl Guest {
                     let takes: Vec<String> = takes.map(|take| take.id.clone()).collect();
                     if !takes.is_empty() {
                         self.asked.extend(takes.iter().cloned());
-                        line.send(&Packet::Text(Text::Need { takes }))?;
+                        line.send(Packet::Text(Text::Need { takes }).to_bytes()?)?;
                     }
                     save_board(&self.topic.dir, &board)?;
                     let _ = self.events.send(Event::State { board, online });
@@ -1248,24 +916,15 @@ mod tests {
         }
     }
 
-    const NEARBY: HostOptions = HostOptions {
-        internet: false,
-        port: 0,
-    };
+    fn host(user: &User) -> (Session, Code) {
+        let session = Session::host(user.topic(), Network::Inside).unwrap();
+        // As a friend would type it.
+        let typed = session.code.to_string().to_lowercase().replace('-', " ");
+        (session, Code::parse(&typed).unwrap())
+    }
 
-    fn host(user: &User) -> (Session, Invite) {
-        let session = Session::host(user.topic(), NEARBY).unwrap();
-        let Ok(Event::Invite {
-            code,
-            reach: Reach::Nearby,
-        }) = session.events.recv()
-        else {
-            panic!("no invitation");
-        };
-        (
-            session,
-            Invite::parse(&format!("Join me: {code} !")).unwrap(),
-        )
+    fn join(topic: Topic, code: &Code) -> Session {
+        Session::join(topic, code.clone(), Network::Inside)
     }
 
     /// Waits for a state that fits.
@@ -1310,12 +969,12 @@ mod tests {
         // Recorded alone, before the session.
         let before = ann.say(0, 0.5, 1);
         let alone = ben.say(1, 0.4, 1);
-        let (hosting, invite) = host(&ann);
-        let ben_in = Session::join(ben.topic(), invite.clone());
+        let (hosting, code) = host(&ann);
+        let ben_in = join(ben.topic(), &code);
         until(&ben_in, "both here", |board, online| {
             online.len() == 2 && board.takes.len() == 2
         });
-        let eve_in = Session::join(eve.topic(), invite);
+        let eve_in = join(eve.topic(), &code);
         until(&eve_in, "all here", |_, online| online.len() == 3);
         eventually("old recordings", || {
             ann.has(&alone) && ben.has(&before) && eve.has(&before) && eve.has(&alone)
@@ -1373,8 +1032,8 @@ mod tests {
         let from_ben: Vec<_> = (10..20)
             .map(|i| ben.say(i, 0.04 * (i + 1) as f32, 30))
             .collect();
-        let (_hosting, invite) = host(&ann);
-        let _ben_in = Session::join(ben.topic(), invite);
+        let (_hosting, code) = host(&ann);
+        let _ben_in = join(ben.topic(), &code);
         eventually("everything arrives", || {
             from_ann.iter().all(|take| ben.has(take)) && from_ben.iter().all(|take| ann.has(take))
         });
@@ -1383,66 +1042,96 @@ mod tests {
     #[test]
     fn strangers_and_other_packs_stay_out() {
         let ann = User::new("Ann");
-        let (_hosting, invite) = host(&ann);
-        let try_with = |invite: Invite, change: &dyn Fn(&mut Topic)| {
+        let (_hosting, code) = host(&ann);
+        let try_with = |change: &dyn Fn(&mut Topic)| {
             let mut topic = User::new("Ben").topic();
             change(&mut topic);
-            ending(&Session::join(topic, invite)).unwrap()
+            ending(&join(topic, &code)).unwrap()
         };
-        let mut wrong = invite.clone();
-        wrong.secret[0] ^= 1;
-        assert_eq!(try_with(wrong, &|_| {}), Reason::WrongCode.text());
         let other = |topic: &mut Topic| topic.sha256 = "1".repeat(64);
-        assert_eq!(
-            try_with(invite.clone(), &other),
-            Reason::DifferentPack.text()
-        );
-        // Somebody else answers at that address.
-        let mut false_host = invite.clone();
-        false_host.fingerprint[0] ^= 1;
-        assert!(try_with(false_host, &|_| {}).contains("could not be reached"));
+        assert_eq!(try_with(&other), Reason::DifferentPack.text());
+        // Somebody who only knows where the host is, but not the code.
+        let mut keys = code.keys();
+        keys.secret = "guess".into();
+        let (_commands, inputs) = channel();
+        let mut stranger = Guest::new(User::new("Eve").topic(), channel().0);
+        let reason = stranger.run(&keys, Network::Inside, &inputs, &AtomicBool::new(false));
+        assert_eq!(reason.as_deref(), Some(Reason::WrongCode.text()));
         // An id is worth nothing without its key.
         let id = ann.me.id.clone();
         let ben = User::new("Ben");
         let mut topic = ben.topic();
         topic.me.id = id;
-        let _in = Session::join(topic, invite);
+        let _in = join(topic, &code);
         until(&_hosting, "under the own id", |_, online| {
             online.contains(&ben.me.id) && online.len() == 2
         });
     }
 
     #[test]
-    fn invitations_survive_chats_and_nonsense_does_not_pass() {
-        let invite = Invite {
-            secret: [7; 16],
-            fingerprint: [9; 32],
-            addresses: vec![
-                "1.2.3.4:5".parse().unwrap(),
-                "[2001:db8::1]:47110".parse().unwrap(),
-            ],
-        };
-        let code = invite.code();
-        assert_eq!(Invite::parse(&format!("  “{code}”\n")).unwrap(), invite);
-        for length in 0..code.len() {
-            if let Ok(shorter) = Invite::parse(&code[..length]) {
-                assert_eq!(shorter.addresses.len(), 1, "only cut between addresses");
-            }
+    fn codes_can_be_typed_in_any_way() {
+        let code = Code(*b"K7P4XQ01T");
+        assert_eq!(code.to_string(), "K7P-4XQ-01T");
+        for typed in ["K7P-4XQ-01T", " k7p4xqoit\n", "k7p 4xq oLt", "K7P–4XQ–01T"] {
+            assert_eq!(Code::parse(typed).unwrap(), code, "{typed}");
         }
-        assert!(Invite::parse("trackcast1-Žluťoučký").is_err());
+        for wrong in ["", "K7P-4XQ-01", "K7P-4XQ-01TT", "K7P-4XQ-01U", "žluťoučký"] {
+            assert!(Code::parse(wrong).is_err(), "{wrong}");
+        }
+        assert_ne!(Code::new().unwrap(), Code::new().unwrap());
+        // Every version and every other app has to come to the same keys.
+        let keys = code.keys();
+        assert_eq!(keys.host.public(), code.keys().host.public());
+        assert_ne!(keys.secret, Code(*b"K7P4XQ01V").keys().secret);
     }
 
     #[test]
-    fn garbage_on_the_port_does_not_hurt() {
+    fn nonsense_from_strangers_does_not_hurt() {
         let ann = User::new("Ann");
-        let (hosting, invite) = host(&ann);
-        for noise in [&b"GET / HTTP/1.1\r\n\r\n"[..], &[0xff; 5000], b""] {
-            let address = invite.addresses.last().unwrap();
-            let mut stream = TcpStream::connect(address).unwrap();
-            let _ = stream.write_all(noise);
+        let (hosting, code) = host(&ann);
+        let stranger = net::open(Network::Inside, None).unwrap();
+        let find = || {
+            let stop = AtomicBool::new(false);
+            Line::connect(&stranger, code.keys().host.public(), 1000, &stop).unwrap()
+        };
+        for noise in [
+            vec![],
+            vec![0],
+            vec![9; 5000],
+            b"\x00{\"type\":\"bye\"}".to_vec(),
+        ] {
+            find().send(noise).unwrap();
         }
+        // Too long for somebody who has not said the code.
+        let mut line = find();
+        line.send(vec![0; MAX_GREETING + 1]).unwrap();
+        assert!(line.receive_within(Duration::from_secs(10)).is_err());
         let ben = User::new("Ben");
-        let _in = Session::join(ben.topic(), invite);
+        let _in = join(ben.topic(), &code);
         until(&hosting, "still works", |_, online| online.len() == 2);
+    }
+
+    /// Really meets through the public servers: `cargo test -p trackcast-core -- --ignored`
+    #[test]
+    #[ignore = "needs the internet"]
+    fn friends_find_each_other_on_the_internet() {
+        let mut ann = User::new("Ann");
+        let take = ann.say(0, 0.5, 20);
+        let started = Instant::now();
+        let hosting = Session::host(ann.topic(), Network::Internet).unwrap();
+        while !matches!(hosting.events.recv().unwrap(), Event::Findable(true)) {}
+        eprintln!("findable after {:?}", started.elapsed());
+        let ben = User::new("Ben");
+        let started = Instant::now();
+        let ben_in = Session::join(ben.topic(), hosting.code.clone(), Network::Internet);
+        until(&ben_in, "both here", |_, online| online.len() == 2);
+        eprintln!("joined after {:?}", started.elapsed());
+        eventually("the recording", || ben.has(&take));
+        eprintln!("recording there after {:?}", started.elapsed());
+        drop(hosting);
+        assert_eq!(
+            ending(&ben_in).as_deref(),
+            Some("The host has ended the session.")
+        );
     }
 }

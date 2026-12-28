@@ -11,7 +11,11 @@ use crate::{
     store::{Dubbing, Store, store},
 };
 use anyhow::{Context as _, Result};
-use gpui_kit::{component::input::InputState, prelude::*, *};
+use gpui_kit::{
+    component::input::{InputEvent, InputState},
+    prelude::*,
+    *,
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -23,9 +27,11 @@ use trackcast_core::{
     dub::{Board, Dub, Person, Sounds},
     hash,
     i18n::{Language, describe, t, tf},
-    media, pack,
+    media,
+    net::Network,
+    pack,
     project::now,
-    session::{Event, HostOptions, Invite, PORT, Reach, Session, Topic},
+    session::{Code, Event, Session, Topic},
     sound::{MAX_TAKE_SECONDS, Voice},
 };
 
@@ -56,8 +62,8 @@ struct Open {
 struct Live {
     session: Session,
     online: Vec<String>,
-    /// For the host: what to pass on.
-    invite: Option<(String, Reach)>,
+    /// For the host: whether friends can find the session yet.
+    is_findable: bool,
     /// A guest is in once the first state has come.
     is_in: bool,
     is_lost: bool,
@@ -96,29 +102,34 @@ pub struct Studio {
     job: Option<Job>,
     dialog: Option<Dialog>,
     code: Entity<InputState>,
-    /// Ask the router to let friends in.
-    internet: bool,
+    network: Network,
     only_mine: bool,
     lines: UniformListScrollHandle,
     refocus: bool,
     language: Option<Language>,
+    _typing: Subscription,
 }
 
 impl Studio {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let code = cx.new(|cx| InputState::new(window, cx));
+        let _typing = cx.subscribe(&code, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => this.join(cx),
+            _ => cx.notify(),
+        });
         Self {
             focus: cx.focus_handle(),
             open: None,
             checking: None,
             job: None,
             dialog: None,
-            code: cx.new(|cx| InputState::new(window, cx)),
-            // Opens a way into the home network, so that has to be wanted.
-            internet: false,
+            code,
+            network: Network::Internet,
             only_mine: false,
             lines: UniformListScrollHandle::new(),
             refocus: false,
             language: None,
+            _typing,
         }
     }
 
@@ -579,15 +590,10 @@ impl Studio {
     }
 
     fn host(&mut self, cx: &mut Context<Self>) {
-        let internet = self.internet;
         let Some(open) = &self.open else {
             return;
         };
-        let options = HostOptions {
-            internet,
-            port: PORT,
-        };
-        match Session::host(open.topic(), options) {
+        match Session::host(open.topic(), self.network) {
             Ok(session) => self.go_live(session, cx),
             Err(error) => notify(describe(&error), cx),
         }
@@ -598,9 +604,9 @@ impl Studio {
         let Some(open) = &self.open else {
             return;
         };
-        match Invite::parse(&code) {
-            Ok(invite) => {
-                let session = Session::join(open.topic(), invite);
+        match Code::parse(&code) {
+            Ok(code) => {
+                let session = Session::join(open.topic(), code, self.network);
                 self.go_live(session, cx);
             }
             Err(error) => notify(describe(&error), cx),
@@ -623,7 +629,7 @@ impl Studio {
             open.live = Some(Live {
                 session,
                 online: Vec::new(),
-                invite: None,
+                is_findable: false,
                 is_in,
                 is_lost: false,
                 _events: events,
@@ -675,7 +681,7 @@ impl Studio {
                     }
                 }
                 Event::Sound => board_changed = true,
-                Event::Invite { code, reach } => live.invite = Some((code, reach)),
+                Event::Findable(findable) => live.is_findable = findable,
                 Event::Lost => {
                     live.is_lost = true;
                     notify(t("The connection was lost. Trying again…"), cx);
@@ -1001,6 +1007,8 @@ mod tests {
             Root::new(studio, window, cx)
         });
         let studio = content.unwrap();
+        // The tests do not need the internet.
+        studio.update(cx, |studio, _| studio.network = Network::Inside);
         let any = window.into();
         studio.update(cx, |studio, cx| studio.open(pack.clone(), cx));
         cx.run_until_parked();
@@ -1048,10 +1056,6 @@ mod tests {
         cx.update_window(any, |_, window, cx| {
             window.click("session", cx);
             window.render_frame(cx);
-            assert!(
-                !studio.read(cx).internet,
-                "the router is only asked if wanted"
-            );
             window.click("host", cx);
         })
         .unwrap();
@@ -1066,9 +1070,12 @@ mod tests {
             }
             panic!("{what}");
         };
-        let live = |studio: &Studio| studio.open.as_ref()?.live.as_ref()?.invite.clone();
-        wait(cx, "no invitation", &|studio| live(studio).is_some());
-        let code = studio.read_with(cx, |studio, _| live(studio).unwrap().0);
+        let live = |studio: &Studio| {
+            let live = studio.open.as_ref()?.live.as_ref()?;
+            live.is_findable.then(|| live.session.code.clone())
+        };
+        wait(cx, "nobody can find it", &|studio| live(studio).is_some());
+        let code = studio.read_with(cx, |studio, _| live(studio).unwrap());
         let sha256 = hash::sha256_file(&pack, &Progress::default()).unwrap();
         let progress = Progress::default();
         let mut theirs = Dub::open(&pack, &sha256, &dir.path().join("ben"), &progress).unwrap();
@@ -1086,7 +1093,7 @@ mod tests {
             me: me.clone(),
             key,
         };
-        let ben = Session::join(topic, Invite::parse(&code).unwrap());
+        let ben = Session::join(topic, code, Network::Inside);
         let other = theirs.project.characters[1].id;
         ben.claim(other);
         let their_line = theirs.project.clips[1].clone();

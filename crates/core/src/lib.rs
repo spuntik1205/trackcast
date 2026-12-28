@@ -8,6 +8,7 @@ pub mod hash;
 pub mod i18n;
 pub mod legacy;
 pub mod media;
+pub mod net;
 pub mod pack;
 pub mod project;
 pub mod session;
